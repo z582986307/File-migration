@@ -138,7 +138,7 @@ function Get-Block([string]$name) {
 
 $blocks = @{}
 $extractFail = $false
-foreach ($name in @('PrepCode', 'ServerCode', 'DownCode')) {
+foreach ($name in @('PrepCode', 'ServerCode', 'DownCode', 'FeedCode', 'SizeFetchCode')) {
     $b = Get-Block $name
     if (-not $b) { Bad ("could not extract `$$name"); $extractFail = $true; continue }
     $blocks[$name] = $b
@@ -236,6 +236,8 @@ $state = [hashtable]::Synchronized(@{
     Done = 0; Bytes = [long]0; Failed = 0; Finished = $false
     Current = ''; Index = 0; Errors = $null
     Counters = [hashtable]::Synchronized(@{})
+    Phase = ''; SourceFiles = [long]0; PlannedBytes = [long]0; PlannedCount = 0
+    Skipped = 0; FeedDone = $false; FeedError = ''
 })
 
 $items = [object[]]@( @{ Type = 'Dir'; Src = $srcRoot; Rel = 'extra\testroot' } )
@@ -370,32 +372,62 @@ Ok ("built {0} download jobs" -f $jobs.Count)
 # The real downloader now pulls from a shared queue with N workers, exactly
 # like the GUI does. Each worker only writes its own counter keys, so the
 # test sums them the same way the GUI timer does.
+# Sum per-worker counters the way the GUI now does it: by worker number, never
+# by enumerating .Keys. Enumerating a [hashtable]::Synchronized while another
+# thread adds a key throws "Collection was modified", and inside a WinForms
+# timer that exception kills the process - reproduced 300/300 in bench.
 function Sum-Counters {
-    param($Counters)
+    param($Counters, [int]$Conc)
     $b = [long]0; $d = [long]0; $f = [long]0
-    foreach ($k in @($Counters.Keys)) {
-        if (-not $k) { continue }
-        $v = [long]$Counters[$k]
-        switch ($k.Substring(0, 1)) {
-            'b' { $b += $v }
-            'd' { $d += $v }
-            'f' { $f += $v }
-        }
+    for ($i = 1; $i -le $Conc; $i++) {
+        if ($Counters.ContainsKey("b$i")) { $b += [long]$Counters["b$i"] }
+        if ($Counters.ContainsKey("d$i")) { $d += [long]$Counters["d$i"] }
+        if ($Counters.ContainsKey("f$i")) { $f += [long]$Counters["f$i"] }
     }
     return @{ Bytes = $b; Done = $d; Failed = $f }
 }
 
 $TDstConc = 4
+# The GUI no longer builds a job list on the UI thread: a producer runspace
+# (FeedCode) waits for the listing, resolves each destination and feeds the
+# shared queue. The test drives exactly that path - if FeedCode is broken the
+# download stage gets nothing.
 function Start-Download {
-    param($Jobs)
+    param($Jobs, [switch]$ViaFeed)
     $state.Done = 0; $state.Bytes = [long]0; $state.Failed = 0
     $state.Finished = $false
     $state.Counters = [hashtable]::Synchronized(@{})
     $state.Errors = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    $state.Phase = ''; $state.PlannedBytes = [long]0; $state.PlannedCount = 0
+    $state.Skipped = 0; $state.FeedDone = $false; $state.FeedError = ''
 
     $queue = New-Object 'System.Collections.Concurrent.BlockingCollection[object]' -ArgumentList 20000
-    foreach ($j in $Jobs) { $queue.Add($j) }
-    $queue.CompleteAdding()
+    $feedWorker = $null
+    if ($ViaFeed) {
+        # dest map: the whole test tree lands under $dstRoot
+        $destMap = @{ 'extra\testroot' = @{ Base = $dstRoot } }
+        try {
+            $fps = [powershell]::Create()
+            [void]$fps.AddScript($blocks['FeedCode'])
+            [void]$fps.AddArgument($state)
+            [void]$fps.AddArgument($queue)
+            [void]$fps.AddArgument($port)
+            [void]$fps.AddArgument('127.0.0.1')
+            [void]$fps.AddArgument('424242')
+            [void]$fps.AddArgument($destMap)
+            [void]$fps.AddArgument('tester')
+            [void]$fps.AddArgument($HOME)
+            [void]$fps.AddArgument($dstRoot)
+            $fh = $fps.BeginInvoke()
+            $feedWorker = @{ Ps = $fps; Handle = $fh }
+        } catch {
+            Show-DeepError $_.Exception 'starting the feed worker'
+            return $false
+        }
+    } else {
+        foreach ($j in $Jobs) { $queue.Add($j) }
+        $queue.CompleteAdding()
+    }
 
     try { [System.Threading.ThreadPool]::SetMinThreads(64, 64) } catch { }
     try { [System.Net.ServicePointManager]::DefaultConnectionLimit = [Math]::Max(16, $TDstConc * 2) } catch { }
@@ -430,7 +462,19 @@ function Start-Download {
         try { $wk.Ps.EndInvoke($wk.Handle) | Out-Null } catch { }
         try { $wk.Ps.Dispose() } catch { }
     }
-    $sum = Sum-Counters $state.Counters
+    if ($feedWorker) {
+        # the feed worker must have finished on its own (it completes the queue)
+        $g2 = 0
+        while (-not $feedWorker.Handle.IsCompleted -and $g2 -lt 200) { Start-Sleep -Milliseconds 100; $g2++ }
+        if (-not $feedWorker.Handle.IsCompleted) {
+            Bad 'the feed worker never finished'
+            $feedWorker.Ps.Stop()
+        } else {
+            try { $feedWorker.Ps.EndInvoke($feedWorker.Handle) | Out-Null } catch { }
+        }
+        try { $feedWorker.Ps.Dispose() } catch { }
+    }
+    $sum = Sum-Counters $state.Counters $TDstConc
     $state.Bytes = $sum.Bytes; $state.Done = $sum.Done; $state.Failed = $sum.Failed
     return $true
 }
@@ -439,11 +483,20 @@ function Get-Hash([string]$p) {
     return (Get-FileHash -LiteralPath $p -Algorithm MD5).Hash
 }
 
-if (-not (Start-Download $jobs)) { Bad 'downloader failed to start'; exit 1 }
+if (-not (Start-Download $jobs -ViaFeed)) { Bad 'downloader failed to start'; exit 1 }
 if ($state.Failed -eq 0) { Ok ("download finished with {0} workers: {1} ok, 0 failed" -f $TDstConc, $state.Done) }
 else {
     Bad ("download finished: {0} ok, {1} failed" -f $state.Done, $state.Failed)
     foreach ($e in $state.Errors) { Write-Host ("           " + $e) -ForegroundColor Red }
+}
+
+# The producer runspace must have walked the listing and queued exactly the
+# files we expect, and must have completed the queue itself.
+if ($state.FeedError) { Bad ("the feed worker reported: " + $state.FeedError) }
+elseif ($state.PlannedCount -eq $jobs.Count -and $state.Skipped -eq 0 -and $state.FeedDone) {
+    Ok ("feed worker queued {0} jobs (declared the same count), nothing skipped" -f $state.PlannedCount)
+} else {
+    Bad ("feed worker queued {0} / {1}, skipped {2}" -f $state.PlannedCount, $jobs.Count, $state.Skipped)
 }
 
 # ------------------------------------------------------------------

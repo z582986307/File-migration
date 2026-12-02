@@ -150,13 +150,13 @@ if ($dynReal.Count -gt 0) {
 Say ''
 Say '[4/6] Structure'
 $required = @(
-    'FS', 'Get-Concurrency', 'Safe-Name', 'Get-SubDirs', 'Get-DirFiles', 'Test-HasSubDir',
+    'FS', 'Get-RateText', 'Get-Concurrency', 'Safe-Name', 'Get-SubDirs', 'Get-DirFiles', 'Test-HasSubDir',
     'Get-Catalog', 'Export-SysItem', 'New-DummyNode', 'New-FolderNode',
     'Get-ChildNodes', 'Set-NodeTreeChecked', 'Update-NodeState', 'Refresh-Ancestors',
     'Expand-Node', 'Collect-CheckedNodes', 'Node-ToPrepItem', 'Node-ToInvItem',
     'Fill-TreeSource', 'Start-SizeScan', 'Start-SourceServer', 'Stop-SourceServer',
     'Http-Json', 'Fill-TargetList', 'Refresh-TargetSizes', 'Build-DestMap',
-    'Resolve-Dest', 'Start-Transfer', 'Apply-Local'
+    'Resolve-Dest', 'Start-Transfer', 'Apply-Local', 'Note-MigrationResult'
 )
 $missing = @()
 foreach ($f in $required) {
@@ -507,6 +507,158 @@ if ($text -match 'if\s*\(-not\s*\$dest\)\s*\{\s*\$skipped\+\+') {
     Ok 'files with no resolvable destination are counted instead of dropped silently'
 } else {
     Bad 'unresolvable files are skipped without a count - a whole failed migration can look like success'
+}
+
+# ------------------------------------------------------------------
+# UI-thread work. Waiting for the source, reading the whole listing and
+# fetching the item sizes used to run on the UI thread: the window froze,
+# would not activate on click and could not be dragged for the whole
+# "wait + build listing" phase, which is minutes to tens of minutes.
+# All of it must now live in background runspaces ($FeedCode/$SizeFetchCode).
+# ------------------------------------------------------------------
+$fm = [regex]::Match($text, '\$FeedCode\s*=\s*@''([\s\S]*?)''@')
+if ($fm.Success) {
+    $fc = $fm.Groups[1].Value
+    if ($fc -match 'api/status' -and $fc -match 'api/files') {
+        Ok 'the listing is fetched on a background runspace (FeedCode)'
+    } else {
+        Bad 'FeedCode does not poll the status and fetch the listing'
+    }
+    if ($fc -match '\$Queue\.TryAdd\(') {
+        Ok 'FeedCode feeds the shared queue itself'
+    } else {
+        Bad 'FeedCode does not feed the queue - the producer would be back on the UI thread'
+    }
+    if ($fc -match '\$Queue\.CompleteAdding\(\)') {
+        Ok 'FeedCode completes the queue so the download workers exit'
+    } else {
+        Bad 'FeedCode does not complete the queue - download workers would hang forever'
+    }
+} else {
+    Bad 'could not find $FeedCode to check that the listing left the UI thread'
+}
+$sfm = [regex]::Match($text, '\$SizeFetchCode\s*=\s*@''([\s\S]*?)''@')
+if ($sfm.Success -and $sfm.Groups[1].Value -match 'api/sizes') {
+    Ok 'item sizes are polled on a background runspace (SizeFetchCode)'
+} else {
+    Bad 'item sizes are still polled somewhere that could block the UI thread'
+}
+
+# the blocking wait loop must be gone from Start-Transfer
+$stm = [regex]::Match($text, 'function\s+Start-Transfer\s*\{([\s\S]*?)\n\}\r?\n')
+if ($stm.Success) {
+    $body = $stm.Groups[1].Value
+    if ($body -match 'api/status' -or $body -match 'api/files') {
+        Bad 'Start-Transfer still talks HTTP on the UI thread - that is what froze the window'
+    } else {
+        Ok 'Start-Transfer does no HTTP work on the UI thread'
+    }
+    if ($body -match 'Application\]::DoEvents\(\)') {
+        Bad 'Start-Transfer still pumps DoEvents - a sign of a blocking loop on the UI thread'
+    } else {
+        Ok 'Start-Transfer does not pump DoEvents'
+    }
+} else {
+    Bad 'could not find Start-Transfer to check it does not block the UI thread'
+}
+
+# the refresh function the timer calls must not make a network request
+$rtm = [regex]::Match($text, 'function\s+Refresh-TargetSizes\s*\{([\s\S]*?)\n\}\r?\n')
+if ($rtm.Success) {
+    if ($rtm.Groups[1].Value -match 'Http-Json') {
+        Bad 'Refresh-TargetSizes still sends an HTTP request from the timer - the UI would stall'
+    } else {
+        Ok 'Refresh-TargetSizes only reads the fetched table, no request from the timer'
+    }
+} else {
+    Bad 'could not find Refresh-TargetSizes'
+}
+
+# the live transfer rate: the server must publish sent bytes per worker, and
+# both panels must turn two samples into a rate. Note the key is "sb<id>", not
+# "S<id>": PowerShell's @{} hashtable is case-INsensitive, so 'S1' and 's1'
+# would collide and the byte and file counts would overwrite each other.
+if ($text -match "\`$svcBKey\s*=\s*'sb'" -and $text -match '\$svcBytes\s*\+=\s*\$read') {
+    Ok 'the server counts sent bytes per worker so a live rate can be shown'
+} else {
+    Bad 'the server does not count sent bytes - no live rate on the old PC'
+}
+if ($text -match "\`$svcBKey\s*=\s*'s'\s*\+") {
+    Bad "the byte counter is 's' + id, which collides with the served-file counter (hashtable keys are case-insensitive)"
+} else {
+    Ok 'the byte counter does not collide with the served-file counter'
+}
+# 'if' is a statement in PowerShell 5.1, not an expression: passing it as an
+# argument ("Log-Src (if (...) {...} else {...})") throws at runtime.
+# Comments mention the bad pattern on purpose, so skip comment lines here.
+$nonComment = (($text -split "\r?\n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+if ($nonComment -match '\w+\s+\(if\s*\(') {
+    Bad "an if-statement is used as an expression - PowerShell 5.1 rejects that at runtime"
+} else {
+    Ok 'no if-statement used where an expression is required'
+}
+if ($text -match 'function\s+Get-RateText' -and $text -match 'SrcRateB' -and $text -match 'DstRateB') {
+    Ok 'both panels sample their byte counters and show a rate'
+} else {
+    Bad 'the live rate display is missing from one of the panels'
+}
+
+# The counter-enumeration race. $State.Counters is [hashtable]::Synchronized;
+# a lock makes each read/write atomic but does NOT make enumeration safe. The
+# UI timer used to do foreach ($k in @($st.Counters.Keys)) every 500 ms while
+# N worker runspaces wrote into the same table. Reproduction: 300/300 throws,
+# and even overwriting an EXISTING key threw 138/200. An unhandled throw inside
+# a WinForms Timer Tick handler terminates the process - the reported "flash
+# exit" with no message, most likely on a long transfer.
+# Only real code lines count: comments mention the bad pattern on purpose.
+$codeLines = ($text -split "\r?\n") | Where-Object { $_ -notmatch '^\s*#' }
+$code = $codeLines -join "`n"
+if ($code -match '\.Counters\.Keys') {
+    Bad 'the UI thread enumerates the shared counter hashtable - concurrent writes throw "Collection was modified" and kill the process'
+} else {
+    Ok 'the shared counter table is never enumerated in code'
+}
+if ($text -match 'function\s+Get-CounterSums' -and $text -match '\$c\.ContainsKey\("b\$i"\)') {
+    Ok 'counters are read by worker number (no enumeration, no lock needed)'
+} else {
+    Bad 'Get-CounterSums is missing or does not read counters by worker number'
+}
+# every key must be created before the workers start, or a worker's first
+# write would add one - which is exactly what breaks enumeration
+if ($text -match '\$st\.Counters\["s\$i"\]\s*=\s*0' -and $text -match '\$st\.Counters\["b\$i"\]\s*=\s*\[long\]0') {
+    Ok 'both worker pools pre-create their counter keys before starting'
+} else {
+    Bad 'counter keys are not pre-created before the worker runspaces start'
+}
+# Same trap for the error list: a synchronized ArrayList does not make
+# foreach safe while download workers Add to it. The UI must snapshot first.
+if ($code -match 'foreach \(\$e in \$st\.Errors\)') {
+    Bad 'the UI enumerates $State.Errors directly - workers Add to it while the timer runs'
+} elseif ($code -match 'foreach \(\$e in @\(\$st\.Errors\)\)') {
+    Ok 'the error list is snapshotted before it is walked'
+} else {
+    Bad 'the error list is never walked - Note-MigrationResult cannot report failures'
+}
+# the select-all box must exist, be wired up, and cascade to every node
+if ($text -match '\$chkAll\.Text\s*=\s*''全选' -and $text -match '\$chkAll\.Add_Click') {
+    Ok 'the select-all box exists and is wired up'
+} else {
+    Bad 'the select-all box is missing from the old-PC panel'
+}
+if ($text -match 'function\s+Start-Transfer' -and $text -match 'function\s+Build-DestMap') {
+    $chkBody = [regex]::Match($text, '\$chkAll\.Add_Click\(\{([\s\S]*?)\n\}\)').Groups[1].Value
+    if ($chkBody -match 'Set-NodeTreeChecked' -and $chkBody -match 'Update-NodeState') {
+        Ok 'select-all cascades to every descendant and refreshes the group counts'
+    } else {
+        Bad 'select-all does not cascade / does not refresh group counts'
+    }
+    if ($chkBody -match '\$script:TreeGuard\s*=\s*\$true') {
+        Ok 'select-all suppresses the per-node check handler while it runs'
+    } else {
+        Bad 'select-all does not set TreeGuard - the per-node handler would fire thousands of times'
+    }
+} else {
+    Bad 'cannot check the select-all handler'
 }
 
 # ------------------------------------------------------------------

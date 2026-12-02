@@ -368,6 +368,15 @@ function FS([double]$b) {
     if ($b -ge 1KB) { return ('{0:N0} KB' -f ($b / 1KB)) }
     return ('{0:N0} B' -f $b)
 }
+# 速率：传进来的是「两次采样之间新增的字节数」和「间隔秒数」。
+# 界面上要的是一眼能看懂的读数，所以小于 1 MB/s 时退回 KB/s。
+function Get-RateText([double]$deltaBytes, [double]$seconds) {
+    if ($seconds -le 0) { return '' }
+    $rate = $deltaBytes / $seconds
+    if ($rate -ge 1MB) { return ('{0:N1} MB/s' -f ($rate / 1MB)) }
+    if ($rate -ge 1KB) { return ('{0:N0} KB/s' -f ($rate / 1KB)) }
+    return ('{0:N0} B/s' -f $rate)
+}
 # 把下拉框里的「自动」或具体数字解析成并发数。
 # 自动 = CPU 核数 × 2，夹在 4..16 之间（再高只会互相抢磁盘和 CPU）。
 function Get-Concurrency($combo) {
@@ -829,6 +838,11 @@ function Send-Err($ctx, [int]$code, [string]$msg) {
 
 $State.Listening = $true
 $svcKey = 's' + [string]$WorkerId
+# 已发送的字节数用 'sb' + 线程号，和文件数（'s' + 线程号）区分开。
+# 注意不能用大小写区分：PowerShell 的 @{} / Synchronized 哈希表默认
+# 不区分大小写，'S1' 和 's1' 会当成同一个键，两个数会互相覆盖。
+$svcBKey = 'sb' + [string]$WorkerId
+$svcBytes = [long]0
 # 1MB 缓冲区只分配一次，循环里反复用。以前每个请求都 New 一个 1MB 数组，
 # 六百万个文件就是六百万次 1MB 分配，光 GC 就能把机器拖垮。
 $buf = New-Object byte[] (1MB)
@@ -936,9 +950,11 @@ while (-not $State.Stop) {
                         if ($read -le 0) { break }
                         $out.Write($buf, 0, $read)
                         $left -= $read
+                        $svcBytes += $read
                     }
                     # 只累加自己的键，避免多个线程同时读写同一个数
-                    $State.Counters[$svcKey] = [int]$State.Counters[$svcKey] + 1
+                    $State.Counters[$svcKey]  = [int]$State.Counters[$svcKey] + 1
+                    $State.Counters[$svcBKey] = $svcBytes
                 } finally { if ($fs) { $fs.Dispose() } }
             }
         }
@@ -1040,6 +1056,138 @@ while (-not $State.Stop) {
 '@
 
 # ==================================================================
+#  后台脚本 E：新机取清单 + 派活（生产者线程）
+#
+#  以前这一段整个跑在 UI 线程上：轮询等旧机整理清单（可能几十分钟）、
+#  再一条条读下上百万行的清单、逐条解析落点并入队。这期间窗口完全冻住，
+#  拖不动、按钮没反应、点到也不激活——用户看到的就是「接收程序特别卡」。
+#
+#  现在丢到独立 runspace 里跑，UI 线程只从 $State 上的计数器读进度。
+# ==================================================================
+$FeedCode = @'
+param($State, $Queue, $Port, $IP, $Code, $DestMap, $OldUser, $HomePath, $TempSysPath)
+
+function Resolve-Dest([string]$rel, $destMap, [string]$oldUser) {
+    $p = "users\$oldUser\"
+    if ($rel.StartsWith($p)) { return (Join-Path $HomePath $rel.Substring($p.Length)) }
+    if ($rel -like 'sys\*')  { return (Join-Path $TempSysPath $rel) }
+    $best = $null; $bestLen = -1
+    foreach ($k in $destMap.Keys) {
+        if ($rel -eq $k) { return $destMap[$k].Base }
+        if ($rel.StartsWith($k + '\') -and $k.Length -gt $bestLen) { $best = $k; $bestLen = $k.Length }
+    }
+    if ($best) { return (Join-Path $destMap[$best].Base $rel.Substring($best.Length + 1)) }
+    return $null
+}
+
+try {
+    # 1) 等旧机把清单整理好
+    $State.Phase = 'wait'
+    $ready = $false
+    $dead = 0
+    while (-not $State.Stop) {
+        try {
+            $rq = [System.Net.HttpWebRequest]::Create("http://$IP`:$Port/api/status?code=$Code")
+            $rq.Timeout = 15000; $rq.KeepAlive = $false
+            $rs = $rq.GetResponse()
+            $sr = New-Object System.IO.StreamReader($rs.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            $s  = $sr.ReadToEnd() | ConvertFrom-Json
+            $sr.Dispose(); $rs.Dispose()
+            $State.SourceFiles = [long]$s.files
+            $dead = 0
+            if ($s.ready) { $ready = $true; break }
+        } catch {
+            # 旧机中途关掉/掉线时不能死等：连续 20 次（约 10 秒）不通就报错退出。
+            $dead++
+            if ($dead -ge 20) {
+                $State.FeedError = '和旧机失去联系，请确认旧机的服务还在运行。'
+                break
+            }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    if (-not $ready) { $State.FeedDone = $true; return }
+
+    # 2) 拉清单，逐条解析落点后入队
+    $State.Phase = 'listing'
+    $rq = [System.Net.HttpWebRequest]::Create("http://$IP`:$Port/api/files?code=$Code")
+    # 读清单不设读超时：几十万行流式返回，中间任何停顿都可能超过默认值。
+    # 注意 ReadWriteTimeout 不接受 0，只能用 Timeout.Infinite（-1）。
+    $rq.Timeout = 180000
+    $rq.ReadWriteTimeout = [System.Threading.Timeout]::Infinite
+    $rq.KeepAlive = $true
+    $rs = $rq.GetResponse()
+    $sr = New-Object System.IO.StreamReader($rs.GetResponseStream(), [System.Text.Encoding]::UTF8)
+
+    $total   = [long]0
+    $count   = 0
+    $skipped = 0
+    $null = $sr.ReadLine()          # 第一行是条数
+    while ($null -ne ($line = $sr.ReadLine())) {
+        if ($State.Stop) { break }
+        if (-not $line) { continue }
+        # 每行格式：序号 \t 大小 \t 相对路径
+        $parts = $line -split "`t", 3
+        if ($parts.Count -lt 3) { continue }
+        $idx = 0
+        if (-not [int]::TryParse($parts[0], [ref]$idx)) { continue }
+        $size = [long]$parts[1]
+        $rel  = $parts[2]
+        $dest = Resolve-Dest $rel $DestMap $OldUser
+        # 解析不出落点就说明这项没被勾上、或者新机上找不到对应盘。
+        # 必须计数并报出来——以前是静默 continue，用户看到的是「没有文件」
+        # 或者干脆显示「迁移完成」，却一个字节都没传。
+        if (-not $dest) { $skipped++; continue }
+        $job = @{ Rel = $rel; Idx = $idx; Size = $size; Dest = $dest }
+        # 队列满了就在这等到有空位（背压）。用带超时的 TryAdd 而不是
+        # Add，是为了在用户点「取消」时能及时醒过来——否则工作线程先退出了，
+        # 这个线程会永远卡在 Add 上。
+        $added = $false
+        while (-not $added -and -not $State.Stop) {
+            try { $added = $Queue.TryAdd($job, 500) } catch { break }
+        }
+        if (-not $added) { break }
+        $total += $size; $count++
+        $State.PlannedBytes = $total
+        $State.PlannedCount = $count
+    }
+    $sr.Dispose(); $rs.Dispose()
+    $State.Skipped = $skipped
+} catch {
+    $State.FeedError = $_.Exception.Message
+} finally {
+    # 告诉工作线程不会再有了；队列里剩余的它们接着做完
+    try { $Queue.CompleteAdding() } catch { }
+    $State.FeedDone = $true
+}
+'@
+
+# ==================================================================
+#  后台脚本 F：新机查询各项大小
+#
+#  以前这个请求由界面定时器每 500 毫秒同步发一次，单次最长等 15 秒。
+#  旧机正忙着发文件时这个请求会排在后面，界面就一直卡在那儿。
+# ==================================================================
+$SizeFetchCode = @'
+param($State, $Port, $IP, $Code, $Table, $Flag)
+while (-not $State.Stop) {
+    try {
+        $rq = [System.Net.HttpWebRequest]::Create("http://$IP`:$Port/api/sizes?code=$Code")
+        $rq.Timeout = 15000; $rq.KeepAlive = $false
+        $rs = $rq.GetResponse()
+        $sr = New-Object System.IO.StreamReader($rs.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $txt = $sr.ReadToEnd()
+        $sr.Dispose(); $rs.Dispose()
+        $r = $txt | ConvertFrom-Json
+        foreach ($p in @($r.sizes.PSObject.Properties)) { $Table[$p.Name] = [long]$p.Value }
+        if ($r.ready) { $Flag['Ready'] = $true; break }
+    } catch { }
+    Start-Sleep -Milliseconds 1000
+}
+$Flag['Stopped'] = $true
+'@
+
+# ==================================================================
 #  状态
 # ==================================================================
 $script:State = [hashtable]::Synchronized(@{
@@ -1068,15 +1216,30 @@ $script:State = [hashtable]::Synchronized(@{
     Index      = 0
     Errors     = $null
     # 并发进度：每个工作线程只写自己的键（b/d/f/s + 线程号），
-    # 主脚本求和显示。这样不需要加锁也不会互相覆盖。
+    # 主脚本按编号求和显示。这样不需要加锁也不会互相覆盖。
+    # 旧机另有 sb+线程号 记已发送字节，用来算实时速率。
     Counters   = [hashtable]::Synchronized(@{})
+    # 新机：出清单的线程（生产者）的进度，界面定时器只读这些。
+    Phase        = ''
+    SourceFiles  = [long]0
+    PlannedBytes = [long]0
+    PlannedCount = 0
+    Skipped      = 0
+    FeedDone     = $false
+    FeedError    = ''
 })
 $script:SizeFlag = [hashtable]::Synchronized(@{ Done = $false })
+$script:SizeTable = [hashtable]::Synchronized(@{})
+$script:SizeFetchFlag = [hashtable]::Synchronized(@{ Ready = $false; Stopped = $false })
 $script:Cats     = $null
 $script:SizePs   = $null
 $script:PrepPs   = $null; $script:PrepHandle   = $null
 $script:SrvWorkers  = @()   # 旧机：N 个服务 runspace
 $script:DownWorkers = @()   # 新机：N 个下载 runspace
+$script:FeedPs      = $null # 新机：出清单的生产者 runspace
+$script:FeedHandle  = $null
+$script:SizeFetchPs = $null # 新机：查询各项大小
+$script:SizeFetchHandle = $null
 $script:DownQueue   = $null
 $script:Concurrency = 1
 $script:DownJobs = $null
@@ -1163,6 +1326,14 @@ $btnAddD   = New-Object System.Windows.Forms.Button
 $btnAddD.Text = '添加自定义文件夹…'; $btnAddD.Location = New-Object System.Drawing.Point(356, 58)
 $btnAddD.Size = New-Object System.Drawing.Size(158, 32)
 foreach ($b in @($btnStart, $btnStopS, $btnSize, $btnAddD)) { $pSrc.Controls.Add($b) }
+
+# 全选 / 全不选：勾上就把所有分类和子项一起勾上，取消就一起取消。
+# 它只是个开关，默认不勾；用户手动改树里的勾选不会同步回来。
+$chkAll = New-Object System.Windows.Forms.CheckBox
+$chkAll.Text = '全选 / 全不选'
+$chkAll.Location = New-Object System.Drawing.Point(528, 64)
+$chkAll.Size = New-Object System.Drawing.Size(160, 24)
+$pSrc.Controls.Add($chkAll)
 
 $treeSrc = New-Object System.Windows.Forms.TreeView
 $treeSrc.Location = New-Object System.Drawing.Point(16, 100)
@@ -1331,6 +1502,31 @@ $pDst.Controls.Add($txtDstLog)
 # ==================================================================
 #  日志
 # ==================================================================
+# 把各工作线程的计数器求和。
+#
+# 这里**不能**遍历 Counters 的键集合。它是 [hashtable]::Synchronized，加锁只
+# 保证单次读/写原子，遍历期间别的线程插入一个新键仍然会让枚举器失效，
+# 抛「集合已修改，可能无法执行枚举」。这个函数是界面定时器每 500 毫秒
+# 调的，异常从 WinForms 的 Tick 处理器里冒出来没人接，进程当场退出——
+# 表现就是「程序闪退、没有任何提示」。文件越多、传得越久，撞上的概率越高。
+#
+# 所以键在起线程之前就一次性建好（每线程一对固定键），这里按编号读。
+# 不遍历、不加锁，怎么并发都不会抛。
+function Get-CounterSums([int]$conc) {
+    $sumB = [long]0; $sumD = [long]0; $sumF = [long]0; $sumS = [long]0; $sumN = [int]0; $sumNB = [long]0
+    $c = $script:State.Counters
+    for ($i = 1; $i -le $conc; $i++) {
+        # 下载线程：b=字节 d=完成 f=失败
+        if ($c.ContainsKey("b$i")) { $sumB += [long]$c["b$i"] }
+        if ($c.ContainsKey("d$i")) { $sumD += [long]$c["d$i"] }
+        if ($c.ContainsKey("f$i")) { $sumF += [long]$c["f$i"] }
+        # 服务线程：s=已服务文件数 sb=已发送字节数
+        if ($c.ContainsKey("s$i"))  { $sumN  += [int]$c["s$i"] }
+        if ($c.ContainsKey("sb$i")) { $sumNB += [long]$c["sb$i"] }
+    }
+    return @{ Bytes = $sumB; Done = $sumD; Failed = $sumF; Served = $sumN; ServedBytes = $sumNB }
+}
+
 function Log-Src([string]$m) {
     $txtSrcLog.AppendText(("[{0}] {1}{2}" -f (Get-Date -Format 'HH:mm:ss'), $m, [Environment]::NewLine))
 }
@@ -1338,6 +1534,24 @@ function Log-Dst([string]$m) {
     $txtDstLog.AppendText(("[{0}] {1}{2}" -f (Get-Date -Format 'HH:mm:ss'), $m, [Environment]::NewLine))
 }
 function Note([string]$m) { [void][System.Windows.Forms.MessageBox]::Show($m, $script:AppName) }
+
+# 传输结束时的提示。以前无论传没传都弹「迁移完成」——一个字节没过去
+# 也是这句话，用户以为搬完了。现在按实际结果说话。
+function Note-MigrationResult($st) {
+    if ($st.Done -eq 0 -and $st.Failed -eq 0) {
+        if ($st.Skipped -gt 0) {
+            Note ("一个文件都没传：{0} 个文件在新机上找不到对应位置。`n`n下面的「落点」选对了吗？`n· 旧机 D 盘的文件，新机也叫 D → 选「还原到旧机上的原路径」`n· 旧机 D 盘在新机叫 E → 选「盘符映射」填 D=E`n· 新机根本没有这个盘 → 选「全部放到一个目录」并指定一个文件夹" -f $st.Skipped)
+        } else {
+            Note '没有可传输的文件。请检查旧机上勾选的内容。'
+        }
+        return
+    }
+    if ($st.Failed -gt 0) {
+        Note ("迁移结束，但有 {0} 个文件失败。`n`n窗口下面的日志里列出了原因，失败的文件重新点「开始迁移」会接着传。" -f $st.Failed)
+        return
+    }
+    Note '迁移完成，详情见窗口下方日志。'
+}
 
 # ==================================================================
 #  树形控件
@@ -1693,6 +1907,12 @@ function Start-SourceServer {
     $conc = Get-Concurrency $cmbSrvConc
     $script:Concurrency = $conc
 
+    # 计数器的键必须在起线程之前一次性建好，之后工作线程只改写不新增。
+    # 界面定时器按编号读这些键求和（不枚举），枚举会在并发插入时抛异常
+    # 把进程带崩——见 Get-CounterSums 的注释。
+    $st.Counters = [hashtable]::Synchronized(@{})
+    for ($i = 1; $i -le $conc; $i++) { $st.Counters["s$i"] = 0; $st.Counters["sb$i"] = [long]0 }
+
     # 这个脚本里没有 C# 编译器可用，让 HttpListener 至少能同时接住这些连接
     try { [System.Threading.ThreadPool]::SetMinThreads(64, 64) } catch { }
     # 服务端每个请求耗时短，连接上限给足，客户端才敢复用连接
@@ -1792,24 +2012,19 @@ function Fill-TargetList($inv) {
     $lvDst.EndUpdate()
 }
 
-function Refresh-TargetSizes([string]$ip, [int]$port, [string]$code) {
-    try {
-        $r = Http-Json "http://$ip`:$port/api/sizes?code=$code"
-        if ($r.ready) { $script:SizesReady = $true }
-        # 大小表的键带点号（如 extra.disk.D_x），必须用 Properties 索引，
-        # 用动态成员访问（sizes 后面直接跟 $id）取不到值。
-        $props = @($r.sizes.PSObject.Properties)
-        foreach ($li in $lvDst.Items) {
-            $id = [string]$li.Tag['Id']
-            foreach ($p in $props) {
-                if ($p.Name -eq $id) {
-                    $v = [long]$p.Value
-                    if ($v -gt 0) { $li.SubItems[1].Text = FS $v }
-                    break
-                }
-            }
+# 把后台线程查回来的大小回填到列表。这里只读内存里的表，不发网络请求——
+# 以前是界面定时器每 500 毫秒同步发一次 HTTP，旧机忙的时候界面就卡住。
+function Refresh-TargetSizes {
+    $table = $script:SizeTable
+    if ($script:SizeFetchFlag['Ready']) { $script:SizesReady = $true }
+    if ($table.Count -eq 0) { return }
+    foreach ($li in $lvDst.Items) {
+        $id = [string]$li.Tag['Id']
+        if ($table.ContainsKey($id)) {
+            $v = [long]$table[$id]
+            if ($v -gt 0) { $li.SubItems[1].Text = FS $v }
         }
-    } catch { }
+    }
 }
 
 function Build-DestMap {
@@ -1872,27 +2087,9 @@ function Start-Transfer {
     $btnGo.Enabled = $false; $btnCancel.Enabled = $true
     $st.Stop = $false
 
-    Log-Dst '正在等待旧机整理文件清单…'
-    $ready = $false
-    for ($i = 0; $i -lt 720; $i++) {
-        try {
-            $s = Http-Json "http://$ip`:$port/api/status?code=$code"
-            if ($s.ready) { $ready = $true; break }
-            $lbDstInfo.Text = "旧机整理中… 已统计 $($s.files) 个文件"
-        } catch { }
-        [System.Windows.Forms.Application]::DoEvents()
-        Start-Sleep -Milliseconds 500
-        if ($st.Stop) { break }
-    }
-    if (-not $ready) {
-        Log-Dst '等待超时或已取消。'
-        $btnGo.Enabled = $true; $btnCancel.Enabled = $false; return
-    }
-    Log-Dst '清单就绪，正在取文件列表…'
-
     # 任务队列：有界阻塞队列，最多排 2 万条。
     # 用一个「无界」的普通队列，六百万个任务对象会一直堆在内存里；
-    # 有界的队列一旦排满，主线程就会在 Add 上等一等，等于自动做了背压，
+    # 有界的队列一旦排满，生产线程就会在 Add 上等一等，等于自动做了背压，
     # 内存占用恒定。工作线程在队列为空时阻塞等待，不空转。
     $queue = New-Object 'System.Collections.Concurrent.BlockingCollection[object]' -ArgumentList 20000
 
@@ -1906,7 +2103,16 @@ function Start-Transfer {
 
     $st.Done = 0; $st.Bytes = 0; $st.Failed = 0; $st.Finished = $false; $st.Index = 0
     $st.Counters = [hashtable]::Synchronized(@{})
+    # 每个下载线程的键先建好，工作线程只改写不新增，这样界面定时器可以按
+    # 编号直接读，不用枚举——枚举在并发下会抛「集合已修改」把进程带崩。
+    for ($i = 1; $i -le $conc; $i++) {
+        $st.Counters["b$i"] = [long]0
+        $st.Counters["d$i"] = [long]0
+        $st.Counters["f$i"] = [long]0
+    }
     $st.Errors = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    $st.Phase = 'wait'; $st.SourceFiles = [long]0; $st.PlannedBytes = [long]0
+    $st.PlannedCount = 0; $st.Skipped = 0; $st.FeedDone = $false; $st.FeedError = ''
 
     Remove-Item -LiteralPath $script:TempSys -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $script:TempSys | Out-Null
@@ -1929,69 +2135,30 @@ function Start-Transfer {
     }
     Log-Dst ("开始迁移，并发 {0}" -f $conc)
 
-    $rq = [System.Net.HttpWebRequest]::Create("http://$ip`:$port/api/files?code=$code")
-    # 读清单不设读超时：几十万行流式返回，中间任何停顿都可能超过默认值。
-    # 注意 ReadWriteTimeout 不接受 0，只能用 Timeout.Infinite（-1）。
-    $rq.Timeout = 180000
-    $rq.ReadWriteTimeout = [System.Threading.Timeout]::Infinite
-    $rq.KeepAlive = $true
-    $rs = $rq.GetResponse()
-    $sr = New-Object System.IO.StreamReader($rs.GetResponseStream(), [System.Text.Encoding]::UTF8)
-
-    $total = [long]0
-    $count = 0
-    $skipped = 0
-    $script:DownCount = 0
-    $null = $sr.ReadLine()          # 第一行是条数
-    while ($null -ne ($line = $sr.ReadLine())) {
-        if (-not $line) { continue }
-        # 每行格式：序号 \t 大小 \t 相对路径
-        $parts = $line -split "`t", 3
-        if ($parts.Count -lt 3) { continue }
-        $idx  = 0
-        if (-not [int]::TryParse($parts[0], [ref]$idx)) { continue }
-        $size = [long]$parts[1]
-        $rel  = $parts[2]
-        $dest = Resolve-Dest $rel $destMap $script:OldUserCache
-        # 解析不出落点就说明这项没被勾上、或者新机上找不到对应盘。
-        # 必须计数并报出来——以前是静默 continue，用户看到的是「没有文件」
-        # 或者干脆显示「迁移完成」，却一个字节都没传。
-        if (-not $dest) { $skipped++; continue }
-        $job = @{ Rel = $rel; Idx = $idx; Size = $size; Dest = $dest }
-        # 队列满了就在这等到有空位（背压）。用带超时的 TryAdd 而不是
-        # Add，是为了在用户点「取消」时能及时醒过来——否则工作线程先退出了，
-        # 主线程会永远卡在这个 Add 上。
-        $added = $false
-        while (-not $added -and -not $st.Stop) {
-            try { $added = $queue.TryAdd($job, 500) } catch { break }
-        }
-        if (-not $added) { break }
-        $total += $size; $count++
-        $script:DownTotal = $total
-        $script:DownCount = $count
-        if ($st.Stop) { break }
-        if (($count % 20000) -eq 0) {
-            $lbDstInfo.Text = "正在整理待传清单… 已排入 $count 个文件"
-            [System.Windows.Forms.Application]::DoEvents()
-        }
-    }
-    $sr.Dispose(); $rs.Dispose()
-
-    if ($count -eq 0) {
+    # 等清单 + 读清单 + 派活全部丢到这个线程里。
+    # 以前这几步都跑在界面线程上：等旧机整理可能要几十分钟，读上百万行
+    # 清单又是好几分钟，这期间窗口完全冻住——拖不动、点了也不激活。
+    # 现在界面只从 $State 上读进度，全程可交互。
+    $feed = [powershell]::Create()
+    [void]$feed.AddScript($FeedCode)
+    [void]$feed.AddArgument($st)
+    [void]$feed.AddArgument($queue)
+    [void]$feed.AddArgument($port)
+    [void]$feed.AddArgument($ip)
+    [void]$feed.AddArgument($code)
+    [void]$feed.AddArgument($destMap)
+    [void]$feed.AddArgument($script:OldUserCache)
+    [void]$feed.AddArgument($script:Home)
+    [void]$feed.AddArgument($script:TempSys)
+    try {
+        $fh = $feed.BeginInvoke()
+        $script:FeedPs = $feed; $script:FeedHandle = $fh
+    } catch {
+        Log-Dst "出错：$($_.Exception.Message)"
+        $st.FeedDone = $true; $st.FeedError = $_.Exception.Message
         try { $queue.CompleteAdding() } catch { }
-        if ($skipped -gt 0) {
-            Log-Dst ("没有可传输的文件：{0} 个文件找不到落点，已全部跳过。" -f $skipped)
-            Note ("一个文件都没传：{0} 个文件在新机上找不到对应位置。`n`n下面的「落点」选对了吗？`n· 旧机 D 盘的文件，新机也叫 D → 选「还原到旧机上的原路径」`n· 旧机 D 盘在新机叫 E → 选「盘符映射」填 D=E`n· 新机根本没有这个盘 → 选「全部放到一个目录」并指定一个文件夹" -f $skipped)
-        } else {
-            Log-Dst '没有匹配到文件。'
-        }
-        $btnGo.Enabled = $true; $btnCancel.Enabled = $false; return
     }
-    Log-Dst ("待传输 {0} 个文件，共 {1}" -f $count, (FS $total))
-    if ($skipped -gt 0) { Log-Dst ("跳过 {0} 个文件（新机上找不到落点）" -f $skipped) }
-
-    # 清单发完，告诉工作线程不会再有了；队列里剩余的他们会接着做完
-    try { $queue.CompleteAdding() } catch { }
+    Log-Dst '正在等待旧机整理文件清单…'
 }
 
 # ==================================================================
@@ -2146,6 +2313,10 @@ function Apply-Local([string]$oldUser) {
 #  定时器：刷新界面
 # ==================================================================
 $script:SizesReady = $false
+# 实时速率的采样基准：B 是上次采样时的累计字节，T 是上次采样时刻。
+# 两个面板各一套，互不干扰。
+$script:SrcRateB = [long]0; $script:SrcRateT = $null
+$script:DstRateB = [long]0; $script:DstRateT = $null
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 500
 $timer.Add_Tick({
@@ -2171,16 +2342,32 @@ $timer.Add_Tick({
 
     # 旧机：准备进度 / 服务状态（已发送数取各服务线程计数之和）
     if ($pSrc.Visible -and $st.Listening) {
-        $srvServed = [int]0
-        foreach ($k in @($st.Counters.Keys)) {
-            if ($k -and $k.StartsWith('s')) { $srvServed += [int]$st.Counters[$k] }
-        }
+        # 按编号读计数器的键，不枚举——见 Get-CounterSums 的注释。
+        $cs = Get-CounterSums $script:Concurrency
+        $srvServed = [int]$cs.Served
+        $srvBytes  = [long]$cs.ServedBytes
         $st.Served = $srvServed
+
+        # 实时速率：拿这次采样和上次采样的字节数差值除以实际间隔秒数。
+        # 不做平滑——用户要的是「现在多快」，数字抖一点没关系。
+        $now = Get-Date
+        $rateTxt = ''
+        if ($script:SrcRateT -and $srvBytes -ge $script:SrcRateB) {
+            $secs = ($now - $script:SrcRateT).TotalSeconds
+            if ($secs -ge 0.2) {
+                $rateTxt = Get-RateText ([double]($srvBytes - $script:SrcRateB)) $secs
+            }
+        }
+        if ($srvBytes -ne $script:SrcRateB) { $script:SrcRateB = $srvBytes }
+        $script:SrcRateT = $now
+
         if (-not $st.PrepDone) {
             $lbSrcStatus.Text = '正在统计要传输的文件…'
         } else {
-            $lbSrcStatus.Text = ("已就绪：{0} 个文件，共 {1}；已发送 {2} 个文件" -f
-                $st.FileCount, (FS $st.TotalBytes), $srvServed)
+            $line = ("已就绪：{0} 个文件，共 {1}；已发送 {2} 个文件、{3}" -f
+                $st.FileCount, (FS $st.TotalBytes), $srvServed, (FS $srvBytes))
+            if ($rateTxt) { $line += "　当前速度 $rateTxt" }
+            $lbSrcStatus.Text = $line
         }
         if ($script:PrepHandle -and $script:PrepPs -and $script:PrepHandle.IsCompleted) {
             try { $script:PrepPs.EndInvoke($script:PrepHandle) } catch { }
@@ -2190,32 +2377,48 @@ $timer.Add_Tick({
         }
     }
 
-    # 新机：回填各项大小
+    # 新机：回填各项大小（只读后台线程查回来的表，不发请求）
     if ($pDst.Visible -and -not $script:SizesReady -and $script:ConnIP) {
-        Refresh-TargetSizes $script:ConnIP $script:ConnPort $script:ConnCode
+        Refresh-TargetSizes
     }
 
-    # 新机：传输进度（把各工作线程的计数器求和，单写者无需加锁）
-    if ($pDst.Visible -and $script:DownWorkers.Count) {
-        $sumB = [long]0; $sumD = [long]0; $sumF = [long]0
-        foreach ($k in @($st.Counters.Keys)) {
-            if (-not $k) { continue }
-            $v = [long]$st.Counters[$k]
-            switch ($k.Substring(0, 1)) {
-                'b' { $sumB += $v }
-                'd' { $sumD += $v }
-                'f' { $sumF += $v }
-            }
+    # 新机：等清单 / 读清单阶段的提示（生产线程写在 $st 上，这里只读）
+    if ($pDst.Visible -and $script:FeedHandle) {
+        if ($st.Phase -eq 'wait') {
+            $lbDstInfo.Text = ("旧机整理中…`n已统计 {0} 个文件" -f (FS $st.SourceFiles))
+        } elseif ($st.Phase -eq 'listing') {
+            $lbDstInfo.Text = ("正在整理待传清单…`n已排入 {0} 个文件、{1}" -f $st.PlannedCount, (FS $st.PlannedBytes))
         }
+    }
+
+    # 新机：传输进度（按编号读计数器求和，不枚举——见 Get-CounterSums）
+    if ($pDst.Visible -and $script:DownWorkers.Count) {
+        $cs = Get-CounterSums $script:Concurrency
+        $sumB = [long]$cs.Bytes; $sumD = [long]$cs.Done; $sumF = [long]$cs.Failed
         $st.Bytes = $sumB; $st.Done = $sumD; $st.Failed = $sumF
-        $tot = $script:DownTotal
+        $tot = [long]$st.PlannedBytes
+        $script:DownTotal = $tot
+        $script:DownCount = [int]$st.PlannedCount
         $pct = if ($tot -gt 0) { [int](1000.0 * ($sumB / $tot)) } else { 0 }
         if ($pct -gt 1000) { $pct = 1000 }
         if ($pct -lt 0) { $pct = 0 }
         $prg.Value = $pct
-        $lbDstInfo.Text = ("{0} / {1} 个文件`n已传 {2} / {3}" -f $sumD, $script:DownCount, (FS $sumB), (FS $tot))
 
-        # 所有工作线程都结束才算传完
+        # 实时速率：这次采样和上次采样的字节差 ÷ 实际间隔秒数
+        $now = Get-Date
+        $rateTxt = ''
+        if ($script:DstRateT -and $sumB -ge $script:DstRateB) {
+            $secs = ($now - $script:DstRateT).TotalSeconds
+            if ($secs -ge 0.2) { $rateTxt = Get-RateText ([double]($sumB - $script:DstRateB)) $secs }
+        }
+        if ($sumB -ne $script:DstRateB) { $script:DstRateB = $sumB }
+        $script:DstRateT = $now
+
+        $info = "{0} / {1} 个文件`n已传 {2} / {3}" -f $sumD, $st.PlannedCount, (FS $sumB), (FS $tot)
+        if ($rateTxt) { $info += "　$rateTxt" }
+        $lbDstInfo.Text = $info
+
+        # 所有下载线程都结束就算传完。生产线程可能还在收尾，不等它。
         $allDone = $true
         foreach ($wk in $script:DownWorkers) {
             if ($wk.Handle -and -not $wk.Handle.IsCompleted) { $allDone = $false; break }
@@ -2227,15 +2430,26 @@ $timer.Add_Tick({
             }
             $script:DownWorkers = @(); $script:DownQueue = $null
             $prg.Value = 1000
-            Log-Dst ("传输结束：成功 {0} 个，失败 {1} 个" -f $sumD, $sumF)
+            if ($st.FeedError) { Log-Dst "整理清单出错：$($st.FeedError)" }
+            Log-Dst ("传输结束：成功 {0} 个，失败 {1} 个，共 {2}" -f $sumD, $sumF, (FS $sumB))
             if ($st.Errors -and $st.Errors.Count) {
                 $n = 0
-                foreach ($e in $st.Errors) { $n++; if ($n -le 30) { Log-Dst "  ! $e" } }
+                # @() 先取快照再遍历：Errors 是同步 ArrayList，它只保证单次
+                # 读写原子，遍历期间别的线程 Add 一样会让枚举器失效。
+                foreach ($e in @($st.Errors)) { $n++; if ($n -le 30) { Log-Dst "  ! $e" } }
                 if ($st.Errors.Count -gt 30) { Log-Dst ("  … 另有 {0} 条" -f ($st.Errors.Count - 30)) }
             }
-            try { Apply-Local $script:OldUserCache } catch { Log-Dst "还原出错：$($_.Exception.Message)" }
+            $script:FeedPs = $null; $script:FeedHandle = $null
             $btnGo.Enabled = $true; $btnCancel.Enabled = $false
-            Note '迁移完成，详情见窗口下方日志。'
+            # 用户点了取消：已经传完的文件都在，直接把进度整理一下收场，
+            # 不当成「迁移完成」，也不跑本机还原那套。
+            if ($st.Stop) {
+                $lbDstInfo.Text = ("已取消。已传 {0} 个文件、{1}" -f $sumD, (FS $sumB))
+                Log-Dst '已取消。已传完的文件保留在新机上，重新点「开始迁移」会接着传。'
+            } else {
+                try { Apply-Local $script:OldUserCache } catch { Log-Dst "还原出错：$($_.Exception.Message)" }
+                Note-MigrationResult $st
+            }
         }
     }
 })
@@ -2315,6 +2529,31 @@ $btnSrc.Add_Click({
 
 $btnDst.Add_Click({ $pDst.Visible = $true; $pDst.BringToFront(); $pMode.Visible = $false })
 
+$chkAll.Add_Click({
+    $want = $chkAll.Checked
+    $guard = $script:TreeGuard
+    $script:TreeGuard = $true
+    $treeSrc.BeginUpdate()
+    try {
+        foreach ($g in $treeSrc.Nodes) {
+            foreach ($c in $g.Nodes) {
+                if ($c.Checked -ne $want) { $c.Checked = $want }
+                Set-NodeTreeChecked $c $want
+            }
+            $g.Checked = $want
+        }
+    } finally {
+        $treeSrc.EndUpdate()
+        $script:TreeGuard = $guard
+    }
+    foreach ($g in $treeSrc.Nodes) { Update-NodeState $g }
+    # 注意：不能写成 Log-Src (if ($want) { ... } else { ... })——if 在
+    # PowerShell 5.1 里是语句不是表达式，当参数传会报「无法将 if 识别为 cmdlet」。
+    $msg = '已全不选。'
+    if ($want) { $msg = '已全选。' }
+    Log-Src $msg
+})
+
 $btnSize.Add_Click({ Start-SizeScan; Log-Src '正在重新统计大小…' })
 
 $btnAddD.Add_Click({
@@ -2391,6 +2630,21 @@ $btnConn.Add_Click({
         $script:SizesReady = $false
         $lbDstInfo.Text = "已连接 $($ping.machine)`n共 $($inv.items.Count) 项可选"
         $btnGo.Enabled = $true
+
+        # 各项大小放到后台线程去查。以前是界面定时器每 500 毫秒同步发一次，
+        # 旧机正忙时这个请求会排在后面，界面就一直卡着不刷新。
+        try {
+            $sps2 = [powershell]::Create()
+            [void]$sps2.AddScript($SizeFetchCode)
+            [void]$sps2.AddArgument($script:State)
+            [void]$sps2.AddArgument($port)
+            [void]$sps2.AddArgument($ip)
+            [void]$sps2.AddArgument($code)
+            [void]$sps2.AddArgument($script:SizeTable)
+            [void]$sps2.AddArgument($script:SizeFetchFlag)
+            $script:SizeFetchPs = $sps2
+            $script:SizeFetchHandle = $sps2.BeginInvoke()
+        } catch { }
     } catch {
         $lbDstInfo.Text = '连接失败'
         Log-Dst "连接失败：$($_.Exception.Message)"
@@ -2434,6 +2688,10 @@ function Stop-AllWorkers {
     foreach ($wk in @($script:SrvWorkers))  { if ($wk) { $workers += $wk } }
     foreach ($wk in @($script:DownWorkers)) { if ($wk) { $workers += $wk } }
     $workers += @{ Ps = $script:PrepPs; Handle = $script:PrepHandle }
+    # 新机的两个单独线程：出清单的生产者、查大小。它们都盯着 State.Stop，
+    # 上面置了标志就会自己退；这里仍然兜底 Stop() 一次，免得卡在网络等待上。
+    $workers += @{ Ps = $script:FeedPs; Handle = $script:FeedHandle }
+    $workers += @{ Ps = $script:SizeFetchPs; Handle = $script:SizeFetchHandle }
     foreach ($wk in $workers) {
         $ps = $wk.Ps
         if (-not $ps) { continue }
@@ -2446,6 +2704,8 @@ function Stop-AllWorkers {
     $script:SrvWorkers = @(); $script:DownWorkers = @()
     $script:DownQueue = $null; $script:SizePs = $null
     $script:PrepPs = $null; $script:PrepHandle = $null
+    $script:FeedPs = $null; $script:FeedHandle = $null
+    $script:SizeFetchPs = $null; $script:SizeFetchHandle = $null
 }
 
 function Remove-NetRules([int]$port) {
