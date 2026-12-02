@@ -438,6 +438,15 @@ if ($text -match '\$script:SrvWorkers' -and $text -match '\$script:DownWorkers')
     Bad 'worker lists missing - exit cleanup would leave orphan powershell.exe'
 }
 
+# ReadWriteTimeout rejects 0 with an ArgumentOutOfRangeException at runtime
+# ("only Timeout.Infinite or a value greater than 0"), which killed the very
+# first migration attempt. "no timeout" must be written as Timeout.Infinite.
+if ($text -match 'ReadWriteTimeout\s*=\s*0\b') {
+    Bad 'ReadWriteTimeout is set to 0 - that throws at runtime; use [System.Threading.Timeout]::Infinite'
+} else {
+    Ok 'no ReadWriteTimeout = 0 (would throw instead of meaning "no timeout")'
+}
+
 # ------------------------------------------------------------------
 Say ''
 Say '============================================================'

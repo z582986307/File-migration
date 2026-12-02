@@ -1950,7 +1950,11 @@ function Start-Transfer {
     Log-Dst ("开始迁移，并发 {0}" -f $conc)
 
     $rq = [System.Net.HttpWebRequest]::Create("http://$ip`:$port/api/files?code=$code")
-    $rq.Timeout = 180000; $rq.ReadWriteTimeout = 0; $rq.KeepAlive = $true
+    # 读清单不设读超时：几十万行流式返回，中间任何停顿都可能超过默认值。
+    # 注意 ReadWriteTimeout 不接受 0，只能用 Timeout.Infinite（-1）。
+    $rq.Timeout = 180000
+    $rq.ReadWriteTimeout = [System.Threading.Timeout]::Infinite
+    $rq.KeepAlive = $true
     $rs = $rq.GetResponse()
     $sr = New-Object System.IO.StreamReader($rs.GetResponseStream(), [System.Text.Encoding]::UTF8)
 
