@@ -1,0 +1,21 @@
+# 编译产物
+PC-Migrate-GUI.exe
+*.exe
+*.exe.prebuild-bak
+
+# 测试脚本 dump 出来的内嵌代码，每次运行都会重新生成
+extracted-blocks/
+
+# 诊断输出
+disk-diagnostic.txt
+disk-diagnostic*.txt
+
+# 备份文件（Fix-BOM 的 .bak，以及改动前的 .zhbak）
+*.bak
+*.zhbak
+
+# 日志
+*.log
+
+# 迁移产生的临时目录（理论上不会进仓库，防一手）
+PCMigrate-*/

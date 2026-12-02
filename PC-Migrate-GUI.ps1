@@ -1,0 +1,2343 @@
+﻿<#
+.SYNOPSIS
+    电脑迁移助手 —— 图形界面，旧机「发送」、新机「接收」。
+
+.DESCRIPTION
+    旧机：在树里勾选要提供出去的内容
+          · 每个分类前面有勾选框，点一下整组全选 / 全不选
+          · 「其他磁盘」下的每个盘可以逐层展开，一直钻到具体文件夹，勾哪层搬哪层
+          → 点「启动接收服务」→ 记下窗口上的 IP 和配对码。
+    新机：输入旧机 IP 和配对码 → 连接 → 核对要搬的内容 → 开始迁移。
+
+    数据通道：新机通过局域网 HTTP 直接从旧机原始位置拉取文件，旧机不必额外腾出大块磁盘，
+    也不用输 Windows 账号密码（旧机的链接靠一次性配对码鉴权）。
+
+    搬不走：已安装程序的本体（必须在新机重装，会带过去软件清单）。
+             OEM 授权绑主板，也无法转移。
+
+.NOTES
+    需要管理员权限，脚本会自行提权。
+    本文件必须保存为「UTF-8 带 BOM」，否则 PowerShell 5.1 会按 GBK 解码导致中文乱码。
+    Build-EXE.ps1 会自动检测并补上 BOM。
+#>
+
+#Requires -Version 5.1
+[CmdletBinding()] param()
+
+# ==================================================================
+#  自提权
+# ==================================================================
+$__id = [Security.Principal.WindowsIdentity]::GetCurrent()
+$__pr = New-Object Security.Principal.WindowsPrincipal($__id)
+if (-not $__pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    $__exe = (Get-Process -Id $PID).Path
+    $__ok  = $false
+    if ($__exe -match '(?i)(powershell|pwsh)(\.exe)?$' -and
+        $PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
+        try {
+            Start-Process -FilePath $__exe -Verb RunAs -WindowStyle Hidden `
+                -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
+            $__ok = $true
+        } catch {
+            try {
+                Start-Process -FilePath $__exe -Verb RunAs `
+                    -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+                $__ok = $true
+            } catch { }
+        }
+    }
+    if (-not $__ok -and $__exe) {
+        try { Start-Process -FilePath $__exe -Verb RunAs; $__ok = $true } catch { }
+    }
+    if (-not $__ok) {
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            [System.Windows.Forms.MessageBox]::Show(
+                '这个程序需要管理员权限，但自动提权失败了。' + [Environment]::NewLine +
+                '请右键选择「以管理员身份运行」。', '电脑迁移助手')
+        } catch { }
+    }
+    exit
+}
+
+# ==================================================================
+#  隐藏控制台黑窗口
+# ==================================================================
+try {
+    if (-not ([System.Management.Automation.PSTypeName]'Win32.Con').Type) {
+        Add-Type -Namespace Win32 -Name Con -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+'@
+    }
+    $__h = [Win32.Con]::GetConsoleWindow()
+    if ($__h -ne [IntPtr]::Zero) { [void][Win32.Con]::ShowWindow($__h, 0) }
+} catch { }
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+[System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
+
+# ==================================================================
+#  高速文件系统辅助类
+#
+#  为什么用 C#：PowerShell 循环遍历目录，每个文件都要包装成
+#  FileInfo 对象、走管道，几十万文件时慢到离谱。同样的事情用
+#  C# 写，快 10~30 倍。这里只编译一次（约 0.3 秒）。
+# ==================================================================
+try {
+    if (-not ([System.Management.Automation.PSTypeName]'FastFS').Type) {
+        Add-Type -Language CSharp -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Diagnostics;
+
+public static class FastFS
+{
+    // 递归求目录总大小。budgetMs > 0 时超时就返回已统计的部分，
+    // 避免在超大目录上无限期卡住。
+    public static long DirSize(string path, int budgetMs)
+    {
+        if (string.IsNullOrEmpty(path)) { return 0; }
+        long total = 0;
+        Stack<string> stack = new Stack<string>();
+        stack.Push(path);
+        Stopwatch sw = Stopwatch.StartNew();
+        while (stack.Count > 0)
+        {
+            string cur = stack.Pop();
+            try
+            {
+                FileInfo[] files = new DirectoryInfo(cur).GetFiles();
+                for (int i = 0; i < files.Length; i++) { total += files[i].Length; }
+            }
+            catch { }
+            try
+            {
+                foreach (DirectoryInfo d in new DirectoryInfo(cur).EnumerateDirectories())
+                {
+                    try { if ((d.Attributes & FileAttributes.ReparsePoint) != 0) { continue; } }
+                    catch { continue; }
+                    stack.Push(d.FullName);
+                }
+            }
+            catch { }
+            if (budgetMs > 0 && sw.ElapsedMilliseconds > budgetMs) { break; }
+        }
+        return total;
+    }
+
+    // 列出子目录名，已滤掉符号链接、点开头的隐藏项和跳过名单里的名字
+    public static string[] SubDirNames(string path, string[] skip)
+    {
+        List<string> list = new List<string>();
+        try
+        {
+            foreach (DirectoryInfo d in new DirectoryInfo(path).EnumerateDirectories())
+            {
+                try { if ((d.Attributes & FileAttributes.ReparsePoint) != 0) { continue; } }
+                catch { continue; }
+                if (d.Name.StartsWith(".")) { continue; }
+                bool skipIt = false;
+                if (skip != null)
+                {
+                    for (int i = 0; i < skip.Length; i++)
+                    {
+                        if (string.Equals(skip[i], d.Name, StringComparison.OrdinalIgnoreCase)) { skipIt = true; break; }
+                    }
+                }
+                if (skipIt) { continue; }
+                list.Add(d.Name);
+            }
+        }
+        catch { }
+        return list.ToArray();
+    }
+
+    // 有没有可显示的子目录，读到第一个就返回，不做完整枚举
+    public static bool HasSubDir(string path)
+    {
+        try
+        {
+            foreach (DirectoryInfo d in new DirectoryInfo(path).EnumerateDirectories())
+            {
+                try { if ((d.Attributes & FileAttributes.ReparsePoint) != 0) { continue; } }
+                catch { continue; }
+                if (d.Name.StartsWith(".")) { continue; }
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    // 递归列出目录下所有文件，返回 "长度\t完整路径" 形式的字符串。
+    // 迁移前整理清单时用这个，比在 PowerShell 里遍历快一个数量级。
+    public static long ListFiles(string root, out string[] entries)
+    {
+        List<string> list = new List<string>();
+        long total = 0;
+        Stack<string> stack = new Stack<string>();
+        if (!string.IsNullOrEmpty(root)) { stack.Push(root); }
+        while (stack.Count > 0)
+        {
+            string cur = stack.Pop();
+            DirectoryInfo di;
+            try { di = new DirectoryInfo(cur); } catch { continue; }
+
+            try
+            {
+                foreach (FileInfo f in di.EnumerateFiles())
+                {
+                    try
+                    {
+                        if ((f.Attributes & FileAttributes.ReparsePoint) != 0) { continue; }
+                        long len = f.Length;
+                        list.Add(len.ToString() + "\t" + f.FullName);
+                        total += len;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+
+            try
+            {
+                foreach (DirectoryInfo d in di.EnumerateDirectories())
+                {
+                    try { if ((d.Attributes & FileAttributes.ReparsePoint) != 0) { continue; } }
+                    catch { continue; }
+                    stack.Push(d.FullName);
+                }
+            }
+            catch { }
+        }
+        entries = list.ToArray();
+        return total;
+    }
+}
+'@
+    }
+} catch { }
+
+# ==================================================================
+#  常量
+# ==================================================================
+$script:AppName = '电脑迁移助手'
+$script:Version = '1.2'
+$script:DefPort = 8788
+$script:Home    = $env:USERPROFILE
+$script:User    = $env:USERNAME
+
+$script:KnownFolders = @('Desktop','Documents','Downloads','Pictures','Videos','Music',
+                         'Favorites','Links','Contacts','Saved Games','Searches','3D Objects')
+$script:DotEntries = @('.ssh','.gitconfig','.git-credentials','.aws','.kube','.docker',
+                       '.npmrc','.yarnrc','.wslconfig','.condarc','.vimrc','.config','.gnupg')
+$script:JunkDirs = @('$RECYCLE.BIN','System Volume Information','Config.Msi','Recovery','MSOCache',
+                     'Windows.old','$WinREAgent','node_modules','.git','__pycache__','.venv')
+$script:LocalAllow = @('Google\Chrome\User Data','Microsoft\Edge\User Data',
+                       'BraveSoftware\Brave-Browser\User Data','Microsoft\OneDrive',
+                       'Microsoft\Windows\Themes')
+
+# 磁盘上不列出来的系统目录
+$script:SkipTop = @('Windows','Program Files','Program Files (x86)','ProgramData','Users',
+                    '$RECYCLE.BIN','System Volume Information','Recovery','PerfLogs',
+                    'Config.Msi','MSOCache','$WinREAgent','Intel','AMD','NVIDIA',
+                    'Documents and Settings','OneDriveTemp','System32','SysWOW64')
+
+# ---- 界面上显示的中文名（磁盘上的真实路径仍是英文，只改显示） ----
+$script:FolderLabel = @{
+    'Desktop' = '桌面'; 'Documents' = '文档'; 'Downloads' = '下载'; 'Pictures' = '图片'
+    'Videos' = '视频'; 'Music' = '音乐'; 'Favorites' = '收藏夹'; 'Links' = '链接'
+    'Contacts' = '联系人'; 'Saved Games' = '保存的游戏'; 'Searches' = '搜索记录'; '3D Objects' = '3D 对象'
+}
+$script:LocalLabel = @{
+    'Google\Chrome\User Data'               = 'Chrome 浏览器数据'
+    'Microsoft\Edge\User Data'              = 'Edge 浏览器数据'
+    'BraveSoftware\Brave-Browser\User Data' = 'Brave 浏览器数据'
+    'Microsoft\OneDrive'                    = 'OneDrive 本地缓存'
+    'Microsoft\Windows\Themes'              = '桌面主题与壁纸'
+}
+$script:DotLabel = @{
+    '.ssh' = 'SSH 密钥与配置'; '.gitconfig' = 'Git 配置'; '.git-credentials' = 'Git 登录凭据'
+    '.aws' = 'AWS 命令行配置'; '.kube' = 'Kubernetes 配置'; '.docker' = 'Docker 配置'
+    '.npmrc' = 'npm 配置'; '.yarnrc' = 'Yarn 配置'; '.wslconfig' = 'WSL 子系统配置'
+    '.condarc' = 'conda 配置'; '.vimrc' = 'Vim 编辑器配置'; '.config' = '通用配置目录'
+    '.gnupg' = 'GnuPG 加密密钥'
+}
+
+# ==================================================================
+#  工作目录
+#
+#  全部按进程号隔离。因为这程序是允许「同一台机器双开」的
+#  （一个当旧机、一个当新机，自己跟自己传），两个实例绝不能共用
+#  同一个暂存目录，否则互相覆盖。
+# ==================================================================
+$script:RunRoot     = Join-Path $env:LOCALAPPDATA 'PCMigrate'
+$script:RunDir      = Join-Path $script:RunRoot "run-$PID"
+$script:InstanceDir = Join-Path $script:RunRoot 'instances'
+$script:StageDir    = Join-Path $script:RunDir 'stage'
+$script:TempSys     = Join-Path $script:RunDir 'ready'
+$script:PortFile    = Join-Path $script:InstanceDir "$PID.json"
+
+New-Item -ItemType Directory -Force -Path $script:RunDir, $script:InstanceDir | Out-Null
+
+# ==================================================================
+#  自动清理
+#
+#  程序自己负责收尾，不需要用户手动跑清理脚本：
+#    · 启动时：把上次崩溃留下的残留（进程已死）清干净
+#    · 退出时：删自己的暂存目录、防火墙规则、登记文件
+#
+#  安全前提：只清理「进程已经不存在」的残留。同机双开时，
+#  另一个还活着的实例绝不会被误伤 —— 用户明确要求过这点。
+# ==================================================================
+function Test-PidAlive([int]$ProcessId) {
+    try {
+        return $null -ne (Get-Process -Id $ProcessId -ErrorAction Stop)
+    } catch { return $false }
+}
+
+function Invoke-Housekeeping {
+    $removed = 0
+
+    # --- 1. 清掉死掉实例留下的登记文件和暂存目录 ---
+    Get-ChildItem -LiteralPath $script:InstanceDir -Filter '*.json' -File -ErrorAction SilentlyContinue | ForEach-Object {
+        $owner = 0
+        try { $owner = [int]((Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).pid) } catch { }
+        if ($owner -gt 0 -and (Test-PidAlive $owner)) { return }   # 还活着，别动
+
+        $port = 0
+        try { $port = [int]((Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).port) } catch { }
+        if ($port -gt 0) {
+            try { & netsh advfirewall firewall delete rule name="PCMigrate-$port" 2>$null | Out-Null } catch { }
+            try { & netsh http delete urlacl url="http://+:$port/" 2>$null | Out-Null } catch { }
+        }
+        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+
+        # 同号的暂存目录也一并清掉
+        $stale = Join-Path $script:RunRoot "run-$owner"
+        if (Test-Path -LiteralPath $stale) {
+            for ($i = 1; $i -le 3; $i++) {
+                try { Remove-Item -LiteralPath $stale -Recurse -Force -ErrorAction Stop; $removed++; break }
+                catch { Start-Sleep -Milliseconds 300 }
+            }
+        }
+    }
+
+    # --- 2. 清掉测试脚本留下的临时目录（超过一小时没人动过才算残留）---
+    foreach ($pat in @('PCMigTest-src-*', 'PCMigTest-dst-*')) {
+        Get-ChildItem -Path (Join-Path $env:TEMP $pat) -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.LastWriteTime -lt (Get-Date).AddHours(-1)) {
+                try { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop; $removed++ } catch { }
+            }
+        }
+    }
+
+    # --- 3. 清掉没有归属的旧暂存目录 ---
+    Get-ChildItem -LiteralPath $script:RunRoot -Directory -Filter 'run-*' -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.Name -eq "run-$PID") { return }
+        $owner = 0
+        [void][int]::TryParse(($_.Name -replace '^run-', ''), [ref]$owner)
+        if ($owner -gt 0 -and (Test-PidAlive $owner)) { return }
+        try { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop; $removed++ } catch { }
+    }
+
+    return $removed
+}
+
+function Register-Instance([int]$port) {
+    try {
+        @{ pid = $PID; port = $port; started = (Get-Date).ToString('s') } |
+            ConvertTo-Json -Compress | Set-Content -LiteralPath $script:PortFile -Encoding UTF8
+    } catch { }
+}
+
+function Unregister-Instance {
+    Remove-Item -LiteralPath $script:PortFile -Force -ErrorAction SilentlyContinue
+}
+
+# ==================================================================
+#  工具函数
+# ==================================================================
+function FS([double]$b) {
+    if ($b -ge 1GB) { return ('{0:N2} GB' -f ($b / 1GB)) }
+    if ($b -ge 1MB) { return ('{0:N1} MB' -f ($b / 1MB)) }
+    if ($b -ge 1KB) { return ('{0:N0} KB' -f ($b / 1KB)) }
+    return ('{0:N0} B' -f $b)
+}
+function Get-LocalIPs {
+    @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+      Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
+      Select-Object -ExpandProperty IPAddress -Unique)
+}
+function Safe-Name([string]$p) {
+    $t = ($p -replace '[:\\/]+', '_').Trim('_')
+    if (-not $t) { $t = 'root' }
+    if ($t.Length -gt 80) { $t = $t.Substring(0, 80) }
+    return $t
+}
+function Test-Drive([string]$path) {
+    try {
+        if ($path -notmatch '^([A-Za-z]):') { return $true }
+        return ([System.IO.DriveInfo]::new($Matches[1])).IsReady
+    } catch { return $false }
+}
+
+# ------------------------------------------------------------------
+#  目录枚举
+#
+#  这里踩过一个坑：为了突破 260 字符路径限制，代码曾经给路径加 \\?\ 前缀。
+#  那是 Win32 API 的写法，.NET Framework 的 Path.GetFullPath 不认，
+#  new DirectoryInfo() 会直接抛 ArgumentException。异常被 catch 吞掉后，
+#  磁盘节点就一个子文件夹都读不出来 —— 表现出来就是「磁盘不能展开选文件夹」。
+#  现在只用原路径；真读失败时把错误记进 $script:LastDirError，由调用方
+#  显示出来，不再静默吞掉。
+# ------------------------------------------------------------------
+$script:LastDirError = ''
+
+function Get-SubDirs {
+    param([string]$Path)
+    $script:LastDirError = ''
+    $out = New-Object 'System.Collections.Generic.List[object]'
+    try {
+        $di = [System.IO.DirectoryInfo]::new($Path)
+        foreach ($d in $di.EnumerateDirectories()) { $out.Add($d) }
+    } catch {
+        $script:LastDirError = $_.Exception.Message
+    }
+    return $out.ToArray()
+}
+
+function Get-DirFiles {
+    param([string]$Path)
+    $script:LastDirError = ''
+    $out = New-Object 'System.Collections.Generic.List[object]'
+    try {
+        $di = [System.IO.DirectoryInfo]::new($Path)
+        foreach ($f in $di.EnumerateFiles()) { $out.Add($f) }
+    } catch {
+        $script:LastDirError = $_.Exception.Message
+    }
+    return $out.ToArray()
+}
+
+# 枚举「值得显示」的子目录：滤掉符号链接、隐藏项、缓存目录和指定的系统目录。
+# 实际工作交给 FastFS（C#），比 PowerShell 循环快得多。
+function Get-VisibleSubDirs {
+    param([string]$Path, [string[]]$Skip)
+    if ($null -eq $Skip) { $Skip = @() }
+    $out = New-Object 'System.Collections.Generic.List[object]'
+    $names = $null
+    if ([System.Management.Automation.PSTypeName]'FastFS'.Type) {
+        $script:LastDirError = ''
+        try {
+            $names = [FastFS]::SubDirNames($Path, [string[]]($script:JunkDirs + $Skip))
+        } catch {
+            $script:LastDirError = $_.Exception.Message
+        }
+    }
+    if ($null -eq $names) {
+        # 退路：C# 类没编译出来时仍用原路径枚举（慢，但能用）
+        $script:LastDirError = ''
+        try {
+            $di = [System.IO.DirectoryInfo]::new($Path)
+            $names = @()
+            foreach ($d in $di.EnumerateDirectories()) { $names += $d.Name }
+        } catch {
+            $script:LastDirError = $_.Exception.Message
+            return $out.ToArray()
+        }
+    }
+    foreach ($n in ($names | Sort-Object)) {
+        $out.Add([pscustomobject]@{ Name = $n; FullName = (Join-Path $Path $n) })
+    }
+    return $out.ToArray()
+}
+
+# 该目录下有没有可显示的子目录。
+# 用 FastFS 读到第一个合格项就返回；慢的老写法保留作退路。
+function Test-HasSubDir {
+    param([string]$Path, [string[]]$Skip)
+    if ([System.Management.Automation.PSTypeName]'FastFS'.Type) {
+        try { return [FastFS]::HasSubDir($Path) } catch { return $false }
+    }
+    $it = $null
+    try {
+        $di = [System.IO.DirectoryInfo]::new($Path)
+        $it = $di.EnumerateDirectories().GetEnumerator()
+        while ($it.MoveNext()) {
+            $d = $it.Current
+            try {
+                if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                if ($d.Name.StartsWith('.')) { continue }
+                if ($script:JunkDirs -contains $d.Name) { continue }
+                return $true
+            } catch { }
+        }
+    } catch {
+    } finally {
+        if ($it) { try { $it.Dispose() } catch { } }
+    }
+    return $false
+}
+
+# ==================================================================
+#  构建「可迁移项」清单
+# ==================================================================
+function Get-Catalog {
+    $catalog = New-Object 'System.Collections.Generic.List[object]'
+    $u = $script:User
+
+    # ---------- 用户文件 ----------
+    $g = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($f in $script:KnownFolders) {
+        $p = Join-Path $script:Home $f
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        $nm = if ($script:FolderLabel.ContainsKey($f)) { "$($script:FolderLabel[$f])（$f）" } else { $f }
+        $g.Add(@{ Id = "user.$f"; Label = $nm; Type = 'Dir'; Src = $p; Rel = "users\$u\$f"; SysKey = '' })
+    }
+    $od = Join-Path $script:Home 'OneDrive'
+    if (Test-Path -LiteralPath $od) {
+        $g.Add(@{ Id = 'user.OneDrive'; Label = 'OneDrive 云盘文件（OneDrive）'; Type = 'Dir'
+                  Src = $od; Rel = "users\$u\OneDrive"; SysKey = '' })
+    }
+    $catalog.Add(@{ Group = '用户文件'; Items = $g })
+
+    # ---------- 应用配置 ----------
+    $g = New-Object 'System.Collections.Generic.List[object]'
+    $roam = Join-Path $script:Home 'AppData\Roaming'
+    if (Test-Path -LiteralPath $roam) {
+        $g.Add(@{ Id = 'appdata.roaming'; Label = '软件设置与账号配置（Roaming）'; Type = 'Dir'
+                  Src = $roam; Rel = "users\$u\AppData\Roaming"; SysKey = '' })
+    }
+    foreach ($rel in $script:LocalAllow) {
+        $p = Join-Path $env:LOCALAPPDATA $rel
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        $nm = if ($script:LocalLabel.ContainsKey($rel)) { $script:LocalLabel[$rel] } else { $rel }
+        $g.Add(@{ Id = "appdata.local.$rel"; Label = $nm; Type = 'Dir'
+                  Src = $p; Rel = "users\$u\AppData\Local\$rel"; SysKey = '' })
+    }
+    $catalog.Add(@{ Group = '应用配置'; Items = $g })
+
+    # ---------- 开发配置 ----------
+    $g = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($d in $script:DotEntries) {
+        $p = Join-Path $script:Home $d
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        $kind = 'Dir'
+        try { if (-not (Get-Item -LiteralPath $p -Force).PSIsContainer) { $kind = 'File' } } catch { }
+        $nm = if ($script:DotLabel.ContainsKey($d)) { "$($script:DotLabel[$d])（$d）" } else { $d }
+        $g.Add(@{ Id = "dot.$d"; Label = $nm; Type = $kind; Src = $p; Rel = "users\$u\$d"; SysKey = '' })
+    }
+    $catalog.Add(@{ Group = '开发配置'; Items = $g })
+
+    # ---------- 系统设置 ----------
+    $g = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($s in @(
+        @{ K = 'wifi';     L = 'Wi-Fi 名称与密码' },
+        @{ K = 'env';      L = '用户环境变量与 PATH' },
+        @{ K = 'hosts';    L = 'hosts 域名解析文件' },
+        @{ K = 'printers'; L = '打印机与端口' },
+        @{ K = 'tasks';    L = '计划任务' },
+        @{ K = 'fonts';    L = '自装字体' },
+        @{ K = 'net';      L = '映射网盘与 DNS 设置' },
+        @{ K = 'apps';     L = '已安装软件清单' },
+        @{ K = 'license';  L = 'Windows 授权信息' }
+    )) {
+        $g.Add(@{ Id = "sys.$($s.K)"; Label = $s.L; Type = 'Sys'; Src = ''
+                  Rel = "sys\$($s.K)"; SysKey = $s.K })
+    }
+    $catalog.Add(@{ Group = '系统设置'; Items = $g })
+
+    # ---------- 软件与驱动 ----------
+    $g = New-Object 'System.Collections.Generic.List[object]'
+    $g.Add(@{ Id = 'sys.drivers'; Label = '第三方驱动包（体积大）'; Type = 'Sys'; Src = ''
+              Rel = 'sys\drivers'; SysKey = 'drivers' })
+    $catalog.Add(@{ Group = '软件与驱动'; Items = $g })
+
+    # ---------- 其他磁盘 ----------
+    # 每块非系统盘是一个节点，展开它就会列出盘上的真实文件夹，可以逐层往里钻。
+    # 子目录在第一次展开时才去读，避免一打开就把整块盘遍历一遍。
+    $sysDrive = $env:SystemDrive.ToUpper()
+    $g = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($dv in [System.IO.DriveInfo]::GetDrives()) {
+        if ($dv.DriveType -ne 'Fixed' -and $dv.DriveType -ne 'Removable') { continue }
+        if (-not $dv.IsReady) { continue }
+        $letter = $dv.Name.Substring(0, 1).ToUpper()
+        if ("$letter`:" -eq $sysDrive) { continue }
+        $tail = if ($dv.DriveType -eq 'Removable') { ' U 盘' } else { '' }
+        $g.Add(@{ Id = "disk.$letter"; Label = "磁盘 $letter$tail"; Type = 'DiskRoot'
+                  Src = "$letter`:\"; Rel = "extra\${letter}_root"; SysKey = ''
+                  SkipNames = $script:SkipTop })
+    }
+    if ($g.Count -gt 0) { $catalog.Add(@{ Group = '其他磁盘'; Items = $g }) }
+
+    return , $catalog
+}
+
+# ==================================================================
+#  系统类项目现场导出
+# ==================================================================
+function Export-SysItem {
+    param([string]$Key, [string]$OutDir)
+    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+    switch ($Key) {
+        'wifi'     { & netsh wlan export profile key=clear "folder=$OutDir" 2>$null | Out-Null }
+        'env'      {
+            [Environment]::GetEnvironmentVariables('User').GetEnumerator() |
+                Select-Object @{n='Name';e={$_.Key}}, @{n='Value';e={$_.Value}} |
+                Export-Csv "$OutDir\user-env.csv" -NoTypeInformation -Encoding UTF8
+        }
+        'hosts'    {
+            $h = "$env:WINDIR\System32\drivers\etc\hosts"
+            if (Test-Path $h) { Copy-Item $h "$OutDir\hosts" -Force }
+        }
+        'printers' {
+            Get-Printer -ErrorAction SilentlyContinue |
+                Select-Object Name, DriverName, PortName, Type, Shared, ShareName |
+                Export-Csv "$OutDir\printers.csv" -NoTypeInformation -Encoding UTF8
+            Get-PrinterPort -ErrorAction SilentlyContinue |
+                Select-Object Name, PrinterHostAddress, PortNumber, Protocol |
+                Export-Csv "$OutDir\printer-ports.csv" -NoTypeInformation -Encoding UTF8
+        }
+        'tasks'    {
+            $n = 0
+            Get-ScheduledTask -ErrorAction SilentlyContinue |
+                Where-Object { $_.TaskPath -notlike '\Microsoft\*' } | ForEach-Object {
+                    try {
+                        $tn = ($_.TaskName -replace '[\\/:*?"<>|]', '_')
+                        Export-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath |
+                            Set-Content -Path "$OutDir\$tn.xml" -Encoding UTF8 -Force
+                        $n++
+                    } catch { }
+                }
+            "$n" | Set-Content "$OutDir\_count.txt"
+        }
+        'fonts'    {
+            $fk = 'HKCU:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
+            if (Test-Path $fk) {
+                (Get-Item $fk).Property | ForEach-Object {
+                    [pscustomobject]@{ FontName = $_; FontFile = (Get-ItemPropertyValue $fk $_) }
+                } | Export-Csv "$OutDir\user-fonts.csv" -NoTypeInformation -Encoding UTF8
+            }
+            $fd = "$env:LOCALAPPDATA\Microsoft\Windows\Fonts"
+            if (Test-Path $fd) { Copy-Item "$fd\*" $OutDir -Force -Recurse -ErrorAction SilentlyContinue }
+        }
+        'net'      {
+            Get-SmbMapping -ErrorAction SilentlyContinue |
+                Select-Object LocalPath, RemotePath, Status |
+                Export-Csv "$OutDir\mapped-drives.csv" -NoTypeInformation -Encoding UTF8
+            Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                Where-Object { $_.ServerAddresses } |
+                Select-Object InterfaceAlias, @{n='ServerAddresses';e={$_.ServerAddresses -join ';'}} |
+                Export-Csv "$OutDir\dns-servers.csv" -NoTypeInformation -Encoding UTF8
+        }
+        'apps'     {
+            $keys = @(
+                'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+                'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+                'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+            )
+            Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName } |
+                Select-Object DisplayName, DisplayVersion, Publisher, InstallDate |
+                Sort-Object DisplayName -Unique |
+                Export-Csv "$OutDir\installed-software.csv" -NoTypeInformation -Encoding UTF8
+            if (Get-Command winget -ErrorAction SilentlyContinue) {
+                try { winget export -o "$OutDir\winget.json" --include-versions --accept-source-agreements 2>$null | Out-Null } catch { }
+            }
+        }
+        'license'  {
+            try { cscript //nologo "$env:WINDIR\System32\slmgr.vbs" /dli | Out-File "$OutDir\license-windows.txt" -Encoding UTF8 } catch { }
+            try {
+                Get-CimInstance SoftwareLicensingService -ErrorAction SilentlyContinue |
+                    Select-Object OA3xOriginalProductKey | Format-List |
+                    Out-File "$OutDir\license-oem-key.txt" -Encoding UTF8
+            } catch { }
+        }
+        'drivers'  {
+            try { & pnputil /export-driver * "$OutDir" 2>$null | Out-File "$OutDir\export.log" } catch { }
+        }
+    }
+}
+
+# ==================================================================
+#  后台脚本 A：统计各项大小
+#  注意：一律用 AddScript(代码) 再逐个 AddArgument(参数)，因为
+#        AddScript(代码, 参数1, 参数2) 这个重载在部分机器上不存在。
+# ==================================================================
+$SizeCode = @'
+param($Items, $Table, $Flag)
+foreach ($i in $Items) {
+    $t = [long]0
+    try {
+        if ($i['Type'] -eq 'File') {
+            $t = ([System.IO.FileInfo]::new([string]$i['Src'])).Length
+        } elseif ([System.Management.Automation.PSTypeName]'FastFS'.Type) {
+            # 每个目录最多花 8 秒，超时就先给个大概值，不让界面一直等
+            $t = [FastFS]::DirSize([string]$i['Src'], 8000)
+        } elseif (Test-Path -LiteralPath $i['Src']) {
+            $base = ([string]$i['Src']).TrimEnd('\')
+            $stk = New-Object 'System.Collections.Generic.Stack[string]'
+            $stk.Push($base)
+            while ($stk.Count -gt 0) {
+                $cur = $stk.Pop()
+                $di = $null
+                try { $di = [System.IO.DirectoryInfo]::new([string]$cur) } catch { continue }
+                try { foreach ($f in $di.EnumerateFiles()) { $t += $f.Length } } catch { }
+                try {
+                    foreach ($d in $di.EnumerateDirectories()) {
+                        if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                        $stk.Push($d.FullName)
+                    }
+                } catch { }
+            }
+        }
+    } catch { }
+    $Table[$i['Id']] = $t
+}
+$Flag['Done'] = $true
+'@
+
+# ==================================================================
+#  后台脚本 B：旧机文件清单
+# ==================================================================
+$PrepCode = @'
+param($State, $Items)
+# 索引表：序号 -> 源文件全路径。下载时只传序号，路径绝不进 URL。
+$map    = New-Object 'System.Collections.Generic.Dictionary[int,string]'
+$lines  = New-Object 'System.Collections.Generic.List[string]'
+$total  = [long]0
+$count  = 0
+foreach ($it in $Items) {
+    $prefix = $it['Rel']
+    try {
+        $isFile = $false
+        if ($it['Type'] -eq 'File') { $isFile = $true }
+        else {
+            try { $isFile = -not ([System.IO.DirectoryInfo]::new([string]$it['Src'])).Exists } catch { }
+        }
+
+        if ($isFile) {
+            $fi  = [System.IO.FileInfo]::new([string]$it['Src'])
+            $rel = "$prefix\" + $fi.Name
+            $map[$count] = $it['Src']
+            $lines.Add("$count`t$($fi.Length)`t$rel")
+            $total += $fi.Length; $count++
+        } else {
+            $srcBase = ([string]$it['Src']).TrimEnd('\')
+            $useFast = $false
+            try { $useFast = [bool]([System.Management.Automation.PSTypeName]'FastFS'.Type) } catch { }
+
+            if ($useFast) {
+                # C# 一次性把整棵目录树扫完，比 PowerShell 循环快得多
+                $entries = $null
+                $sub = [long]0
+                try { $sub = [FastFS]::ListFiles($srcBase, [ref]$entries) } catch { $entries = $null }
+                if ($null -ne $entries) {
+                    foreach ($e in $entries) {
+                        $tab = $e.IndexOf("`t")
+                        if ($tab -lt 1) { continue }
+                        $len   = $e.Substring(0, $tab)
+                        $plain = $e.Substring($tab + 1)
+                        $rel   = $prefix + '\' + $plain.Substring($srcBase.Length).TrimStart('\')
+                        $map[$count] = $plain
+                        $lines.Add("$count`t$len`t$rel")
+                        $count++
+                    }
+                    $total += $sub
+                }
+                $State.FileCount = $count
+            } else {
+                $stk = New-Object 'System.Collections.Generic.Stack[string]'
+                $stk.Push($srcBase)
+                while ($stk.Count -gt 0) {
+                    $cur = $stk.Pop()
+                    $di  = $null
+                    try { $di = [System.IO.DirectoryInfo]::new([string]$cur) } catch { continue }
+                    try {
+                        foreach ($f in $di.EnumerateFiles()) {
+                            if (($f.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                            $plain = $f.FullName
+                            $sub2  = $plain.Substring($srcBase.Length).TrimStart('\')
+                            $rel   = "$prefix\$sub2"
+                            $map[$count] = $plain
+                            $lines.Add("$count`t$($f.Length)`t$rel")
+                            $total += $f.Length; $count++
+                        }
+                    } catch { }
+                    try {
+                        foreach ($d in $di.EnumerateDirectories()) {
+                            if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                            $stk.Push($d.FullName)
+                        }
+                    } catch { }
+                    if (($count % 2000) -eq 0) { $State.FileCount = $count }
+                }
+            }
+        }
+    } catch { }
+}
+$State.Map        = $map
+$State.FileLines  = $lines
+$State.FileCount  = $count
+$State.TotalBytes = $total
+$State.PrepDone   = $true
+'@
+
+# ==================================================================
+#  后台脚本 C：旧机 HTTP 服务
+# ==================================================================
+$ServerCode = @'
+param($State, $Port)
+function Send-Json($ctx, $obj) {
+    $b = [System.Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Depth 8 -Compress))
+    $ctx.Response.StatusCode      = 200
+    $ctx.Response.ContentType     = 'application/json; charset=utf-8'
+    $ctx.Response.ContentLength64 = $b.Length
+    $ctx.Response.OutputStream.Write($b, 0, $b.Length)
+}
+function Send-Err($ctx, [int]$code, [string]$msg) {
+    try {
+        $b = [System.Text.Encoding]::UTF8.GetBytes((@{ ok = $false; error = $msg } | ConvertTo-Json -Compress))
+        $ctx.Response.StatusCode      = $code
+        $ctx.Response.ContentType     = 'application/json; charset=utf-8'
+        $ctx.Response.ContentLength64 = $b.Length
+        $ctx.Response.OutputStream.Write($b, 0, $b.Length)
+    } catch { }
+}
+
+$listener = New-Object System.Net.HttpListener
+$listener.Prefixes.Add("http://+:$Port/")
+try { $listener.Start() } catch {
+    $State.Fatal = $_.Exception.Message
+    $State.Listening = $false
+    return
+}
+$State.Listener  = $listener
+$State.Listening = $true
+$State.Served    = 0
+
+while (-not $State.Stop) {
+    $ctx = $null
+    try { $ctx = $listener.GetContext() } catch { break }
+    if ($null -eq $ctx) { continue }
+    try {
+        $req  = $ctx.Request
+        $path = $req.Url.AbsolutePath.TrimEnd('/').ToLower()
+        $code = $req.QueryString['code']
+
+        if ($path -eq '/api/ping') {
+            Send-Json $ctx @{ ok = $true; app = 'PCMigrate'; version = $State.Version;
+                              machine = $State.Machine; oldUser = $State.OldUser }
+        }
+        elseif ($code -ne $State.Code) {
+            Send-Err $ctx 403 '配对码不正确'
+        }
+        elseif ($path -eq '/api/inventory') {
+            Send-Json $ctx @{ ok = $true; items = $State.Items }
+        }
+        elseif ($path -eq '/api/sizes') {
+            Send-Json $ctx @{ ok = $true; ready = [bool]$State.SizeDone; sizes = $State.ItemSizes }
+        }
+        elseif ($path -eq '/api/status') {
+            Send-Json $ctx @{ ok = $true; ready = [bool]$State.PrepDone;
+                              files = [int]$State.FileCount; bytes = [long]$State.TotalBytes }
+        }
+        elseif ($path -eq '/api/files') {
+            if (-not $State.PrepDone) { Send-Err $ctx 503 '旧机仍在整理文件清单' }
+            else {
+                $sb = New-Object System.Text.StringBuilder
+                [void]$sb.Append("$($State.FileCount)`n")
+                foreach ($l in $State.FileLines) { [void]$sb.Append($l).Append("`n") }
+                $b = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
+                $ctx.Response.StatusCode      = 200
+                $ctx.Response.ContentType     = 'text/plain; charset=utf-8'
+                $ctx.Response.ContentLength64 = $b.Length
+                $ctx.Response.OutputStream.Write($b, 0, $b.Length)
+            }
+        }
+        elseif ($path -eq '/api/file') {
+            # 只接受序号，路径绝不进 URL。
+            # 以前用 ?rel=<路径> 传，HttpListener 会自动做 URL 解码，
+            # 而键是手动 EscapeDataString 编码的，两边对不上，全部 404。
+            # 改成序号后，中文、空格、反斜杠、加号都不会再出问题。
+            $idxTxt = $req.QueryString['i']
+            $src = $null
+            $idx = -1
+            if ($idxTxt -and [int]::TryParse($idxTxt, [ref]$idx)) {
+                if ($State.Map.ContainsKey($idx)) { $src = $State.Map[$idx] }
+            }
+            if (-not $src) { Send-Err $ctx 404 '文件不在可迁移清单中' }
+            else {
+                $fs = $null
+                try {
+                    $fs = [System.IO.FileStream]::new([string]$src, [System.IO.FileMode]::Open,
+                            [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                    $len   = $fs.Length
+                    $start = [long]0
+                    $end   = $len - 1
+                    $partial = $false
+                    $range = $req.Headers['Range']
+                    if ($range -and $range -match 'bytes=(\d+)-(\d*)') {
+                        $start = [long]$Matches[1]
+                        if ($Matches[2] -ne '') { $end = [long]$Matches[2] }
+                        if ($start -lt $len) { $partial = $true } else { $start = 0; $end = $len - 1 }
+                    }
+                    $cnt = $end - $start + 1
+                    if ($cnt -lt 0) { $cnt = 0 }
+                    $ctx.Response.ContentType     = 'application/octet-stream'
+                    $ctx.Response.StatusCode      = if ($partial) { 206 } else { 200 }
+                    $ctx.Response.ContentLength64 = $cnt
+                    if ($partial) { $ctx.Response.AddHeader('Content-Range', "bytes $start-$end/$len") }
+                    $fs.Position = $start
+                    $buf  = New-Object byte[] (1MB)
+                    $left = $cnt
+                    $out  = $ctx.Response.OutputStream
+                    while ($left -gt 0 -and -not $State.Stop) {
+                        $want = [Math]::Min([long]$buf.Length, $left)
+                        $read = $fs.Read($buf, 0, [int]$want)
+                        if ($read -le 0) { break }
+                        $out.Write($buf, 0, $read)
+                        $left -= $read
+                    }
+                    $State.Served = [int]$State.Served + 1
+                } finally { if ($fs) { $fs.Dispose() } }
+            }
+        }
+        else { Send-Err $ctx 404 '未知接口' }
+    } catch {
+        try { Send-Err $ctx 500 $_.Exception.Message } catch { }
+    } finally {
+        try { $ctx.Response.OutputStream.Close() } catch { }
+        try { $ctx.Response.Close() } catch { }
+    }
+}
+try { $listener.Stop() } catch { }
+$State.Listening = $false
+'@
+
+# ==================================================================
+#  后台脚本 D：新机下载
+# ==================================================================
+$DownCode = @'
+param($State, $Jobs, $Port, $IP, $Code)
+$done  = [long]0
+$bytes = [long]0
+$i = 0
+foreach ($j in $Jobs) {
+    if ($State.Stop) { break }
+    $i++
+    $State.Index   = $i
+    $State.Current = $j['Rel']
+    $dest = $j['Dest']
+    $size = [long]$j['Size']
+    $idx  = [int]$j['Idx']
+    $dir  = Split-Path -Parent $dest
+    try {
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    } catch { }
+
+    $ok   = $false
+    $tryN = 0
+    while (-not $ok -and $tryN -lt 3 -and -not $State.Stop) {
+        $tryN++
+        $have = [long]0
+        try { if (Test-Path -LiteralPath $dest) { $have = ([System.IO.FileInfo]::new([string]$dest)).Length } } catch { }
+        if ($have -eq $size -and $size -gt 0) { $ok = $true; break }
+        try {
+            $url = "http://$IP`:$Port/api/file?code=$Code&i=$idx"
+            $rq = [System.Net.HttpWebRequest]::Create($url)
+            $rq.Timeout = 30000
+            $rq.ReadWriteTimeout = 1800000
+            $rq.KeepAlive = $false
+            if ($have -gt 0 -and $have -lt $size) { $rq.AddRange($have) }
+            $rs  = $rq.GetResponse()
+            $in  = $rs.GetResponseStream()
+            $mode = if ($have -gt 0 -and $have -lt $size) { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }
+            $outs = [System.IO.FileStream]::new([string]$dest, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            $buf = New-Object byte[] (1MB)
+            while ($true) {
+                if ($State.Stop) { break }
+                $r = $in.Read($buf, 0, $buf.Length)
+                if ($r -le 0) { break }
+                $outs.Write($buf, 0, $r)
+                $bytes += $r
+                $State.Bytes = $bytes
+            }
+            $outs.Dispose(); $in.Dispose(); $rs.Dispose()
+            $now = ([System.IO.FileInfo]::new([string]$dest)).Length
+            if ($now -eq $size) { $ok = $true }
+            else { $State.Errors.Add("$($j['Rel']) 大小不符（$now / $size）") }
+        } catch {
+            $State.Errors.Add("$($j['Rel']) 第 $tryN 次失败：$($_.Exception.Message)")
+            Start-Sleep -Seconds 2
+        }
+    }
+    if ($ok) { $done++ } else { $State.Failed++ }
+    $State.Done = $done
+}
+$State.Finished = $true
+'@
+
+# ==================================================================
+#  状态
+# ==================================================================
+$script:State = [hashtable]::Synchronized(@{
+    Version    = $script:Version
+    Machine    = $env:COMPUTERNAME
+    OldUser    = $script:User
+    Code       = ''
+    Stop       = $false
+    Listening  = $false
+    Fatal      = ''
+    Listener   = $null
+    PrepDone   = $false
+    FileCount  = 0
+    TotalBytes = [long]0
+    FileLines  = $null
+    Map        = $null
+    Served     = 0
+    Items      = @()
+    ItemSizes  = [hashtable]::Synchronized(@{})
+    SizeDone   = $false
+    Done       = 0
+    Bytes      = [long]0
+    Failed     = 0
+    Finished   = $false
+    Current    = ''
+    Index      = 0
+    Errors     = $null
+})
+$script:SizeFlag = [hashtable]::Synchronized(@{ Done = $false })
+$script:Cats     = $null
+$script:SizePs   = $null
+$script:PrepPs   = $null; $script:PrepHandle   = $null
+$script:ServerPs = $null; $script:ServerHandle = $null
+$script:DownPs   = $null; $script:DownHandle   = $null
+$script:DownJobs = $null
+$script:DownTotal = [long]0
+$script:OldUserCache = $script:User
+$script:SizesFilled = $false
+$script:TreeGuard = $false
+$script:NodeById  = @{}
+$script:NextDynId = 0
+$script:ActivePort = 0
+
+# ==================================================================
+#  界面
+# ==================================================================
+$form                 = New-Object System.Windows.Forms.Form
+$form.Text            = "$($script:AppName) v$($script:Version)"
+$form.ClientSize      = New-Object System.Drawing.Size(940, 700)
+$form.StartPosition   = 'CenterScreen'
+$form.FormBorderStyle = 'FixedDialog'
+$form.MaximizeBox     = $false
+$form.Font            = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+$form.BackColor       = [System.Drawing.Color]::FromArgb(248, 249, 251)
+$cAcc = [System.Drawing.Color]::FromArgb(0, 120, 212)
+$cDim = [System.Drawing.Color]::FromArgb(105, 110, 118)
+
+# ---------------- 面板 1：选择身份 ----------------
+$pMode = New-Object System.Windows.Forms.Panel
+$pMode.Dock = 'Fill'; $pMode.BackColor = $form.BackColor
+$form.Controls.Add($pMode)
+
+$pMode.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
+    Text = '两台电脑之间搬家，先选一下你现在坐的是哪台'
+    Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 15, [System.Drawing.FontStyle]::Bold)
+    Location = New-Object System.Drawing.Point(56, 52); Size = New-Object System.Drawing.Size(840, 40) }))
+$pMode.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
+    Text = "旧机和新机都要打开本程序，两个窗口同时保持开着。`n新机连上旧机之后，可以在新机上核对要搬走的内容。"
+    Location = New-Object System.Drawing.Point(60, 98); Size = New-Object System.Drawing.Size(840, 50)
+    ForeColor = $cDim }))
+
+function New-BigButton([string]$text, [string]$sub, [int]$x) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = "$text`n`n$sub"
+    $b.Location = New-Object System.Drawing.Point($x, 180)
+    $b.Size = New-Object System.Drawing.Size(380, 180)
+    $b.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 12)
+    $b.FlatStyle = 'Flat'
+    $b.BackColor = [System.Drawing.Color]::White
+    $b.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(215, 218, 224)
+    $b.Cursor = 'Hand'
+    return $b
+}
+$btnSrc = New-BigButton '我是旧电脑' "（发送端）`n把数据提供给新机" 56
+$btnDst = New-BigButton '我是新电脑' "（接收端）`n把数据接收过来" 486
+$pMode.Controls.Add($btnSrc); $pMode.Controls.Add($btnDst)
+
+$pMode.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
+    Text = '提示：两台电脑接同一个路由器，优先用网线。旧机上的软件最好先关掉——正在写入的数据库类文件可能拷到不一致的状态。'
+    Location = New-Object System.Drawing.Point(60, 400); Size = New-Object System.Drawing.Size(820, 40)
+    ForeColor = [System.Drawing.Color]::FromArgb(150, 95, 30) }))
+
+# ---------------- 面板 2：旧机 ----------------
+$pSrc = New-Object System.Windows.Forms.Panel
+$pSrc.Dock = 'Fill'; $pSrc.BackColor = $form.BackColor; $pSrc.Visible = $false
+$form.Controls.Add($pSrc)
+
+$lbSrcInfo = New-Object System.Windows.Forms.Label
+$lbSrcInfo.Location = New-Object System.Drawing.Point(16, 10)
+$lbSrcInfo.Size = New-Object System.Drawing.Size(908, 44)
+$lbSrcInfo.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
+$lbSrcInfo.Text = '尚未启动。勾选要提供出去的内容（点分类前的勾选框可整组全选/全不选；展开「其他磁盘」里的盘可以钻到具体文件夹），然后点「启动接收服务」。'
+$pSrc.Controls.Add($lbSrcInfo)
+
+$btnStart  = New-Object System.Windows.Forms.Button
+$btnStart.Text = '启动接收服务'; $btnStart.Location = New-Object System.Drawing.Point(16, 58)
+$btnStart.Size = New-Object System.Drawing.Size(128, 32)
+$btnStopS  = New-Object System.Windows.Forms.Button
+$btnStopS.Text = '停止'; $btnStopS.Location = New-Object System.Drawing.Point(152, 58)
+$btnStopS.Size = New-Object System.Drawing.Size(70, 32); $btnStopS.Enabled = $false
+$btnSize   = New-Object System.Windows.Forms.Button
+$btnSize.Text = '重新计算大小'; $btnSize.Location = New-Object System.Drawing.Point(230, 58)
+$btnSize.Size = New-Object System.Drawing.Size(118, 32)
+$btnChkAll = New-Object System.Windows.Forms.Button
+$btnChkAll.Text = '全部全选 / 全不选'; $btnChkAll.Location = New-Object System.Drawing.Point(356, 58)
+$btnChkAll.Size = New-Object System.Drawing.Size(148, 32)
+$btnAddD   = New-Object System.Windows.Forms.Button
+$btnAddD.Text = '添加自定义文件夹…'; $btnAddD.Location = New-Object System.Drawing.Point(512, 58)
+$btnAddD.Size = New-Object System.Drawing.Size(158, 32)
+$btnExpand = New-Object System.Windows.Forms.Button
+$btnExpand.Text = '展开 / 折叠分类'; $btnExpand.Location = New-Object System.Drawing.Point(678, 58)
+$btnExpand.Size = New-Object System.Drawing.Size(148, 32)
+foreach ($b in @($btnStart, $btnStopS, $btnSize, $btnChkAll, $btnAddD, $btnExpand)) { $pSrc.Controls.Add($b) }
+
+$treeSrc = New-Object System.Windows.Forms.TreeView
+$treeSrc.Location = New-Object System.Drawing.Point(16, 100)
+$treeSrc.Size = New-Object System.Drawing.Size(908, 348)
+$treeSrc.CheckBoxes = $true
+$treeSrc.ShowLines = $true
+$treeSrc.ShowPlusMinus = $true
+$treeSrc.ShowRootLines = $true
+$treeSrc.HideSelection = $false
+$treeSrc.BackColor = [System.Drawing.Color]::White
+$treeSrc.ItemHeight = 22
+$pSrc.Controls.Add($treeSrc)
+
+$lbSrcStatus = New-Object System.Windows.Forms.Label
+$lbSrcStatus.Location = New-Object System.Drawing.Point(16, 454)
+$lbSrcStatus.Size = New-Object System.Drawing.Size(908, 22)
+$lbSrcStatus.ForeColor = $cDim
+$lbSrcStatus.Text = '未启动'
+$pSrc.Controls.Add($lbSrcStatus)
+
+$txtSrcLog = New-Object System.Windows.Forms.TextBox
+$txtSrcLog.Location = New-Object System.Drawing.Point(16, 480)
+$txtSrcLog.Size = New-Object System.Drawing.Size(908, 204)
+$txtSrcLog.Multiline = $true; $txtSrcLog.ReadOnly = $true; $txtSrcLog.ScrollBars = 'Vertical'
+$txtSrcLog.BackColor = [System.Drawing.Color]::White
+$pSrc.Controls.Add($txtSrcLog)
+
+# ---------------- 面板 3：新机 ----------------
+$pDst = New-Object System.Windows.Forms.Panel
+$pDst.Dock = 'Fill'; $pDst.BackColor = $form.BackColor; $pDst.Visible = $false
+$form.Controls.Add($pDst)
+
+$pDst.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
+    Text = '旧机 IP'; Location = New-Object System.Drawing.Point(16, 16); Size = New-Object System.Drawing.Size(58, 24) }))
+$txtIP = New-Object System.Windows.Forms.TextBox
+$txtIP.Location = New-Object System.Drawing.Point(76, 13); $txtIP.Size = New-Object System.Drawing.Size(128, 24)
+$txtIP.Text = '192.168.1.100'
+$pDst.Controls.Add($txtIP)
+
+$pDst.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
+    Text = '端口'; Location = New-Object System.Drawing.Point(212, 16); Size = New-Object System.Drawing.Size(36, 24) }))
+$txtPort = New-Object System.Windows.Forms.TextBox
+$txtPort.Location = New-Object System.Drawing.Point(250, 13); $txtPort.Size = New-Object System.Drawing.Size(58, 24)
+$txtPort.Text = "$($script:DefPort)"
+$pDst.Controls.Add($txtPort)
+
+$pDst.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
+    Text = '配对码'; Location = New-Object System.Drawing.Point(316, 16); Size = New-Object System.Drawing.Size(54, 24) }))
+$txtCode = New-Object System.Windows.Forms.TextBox
+$txtCode.Location = New-Object System.Drawing.Point(372, 13); $txtCode.Size = New-Object System.Drawing.Size(84, 24)
+$pDst.Controls.Add($txtCode)
+
+$btnConn = New-Object System.Windows.Forms.Button
+$btnConn.Text = '连接'; $btnConn.Location = New-Object System.Drawing.Point(466, 12)
+$btnConn.Size = New-Object System.Drawing.Size(84, 27)
+$pDst.Controls.Add($btnConn)
+
+$lbDstInfo = New-Object System.Windows.Forms.Label
+$lbDstInfo.Location = New-Object System.Drawing.Point(558, 15)
+$lbDstInfo.Size = New-Object System.Drawing.Size(366, 40)
+$lbDstInfo.ForeColor = $cDim
+$lbDstInfo.Text = '（配对码显示在旧机窗口顶部）'
+$pDst.Controls.Add($lbDstInfo)
+
+$lvDst = New-Object System.Windows.Forms.ListView
+$lvDst.Location = New-Object System.Drawing.Point(16, 58)
+$lvDst.Size = New-Object System.Drawing.Size(908, 316)
+$lvDst.View = 'Details'; $lvDst.CheckBoxes = $true; $lvDst.FullRowSelect = $true
+$lvDst.HeaderStyle = 'Nonclickable'; $lvDst.ShowGroups = $true
+[void]$lvDst.Columns.Add('内容', 720)
+[void]$lvDst.Columns.Add('大小', 150)
+$pDst.Controls.Add($lvDst)
+
+$grpDest     = New-Object System.Windows.Forms.GroupBox
+$grpDest.Text = '自选文件夹与开发配置还原到哪里'
+$grpDest.Location = New-Object System.Drawing.Point(16, 380)
+$grpDest.Size = New-Object System.Drawing.Size(586, 106)
+$pDst.Controls.Add($grpDest)
+
+$rb1 = New-Object System.Windows.Forms.RadioButton
+$rb1.Text = '还原到旧机上的原路径'; $rb1.Location = New-Object System.Drawing.Point(12, 22)
+$rb1.Size = New-Object System.Drawing.Size(300, 22); $rb1.Checked = $true
+$rb2 = New-Object System.Windows.Forms.RadioButton
+$rb2.Text = '盘符映射  旧→新：'; $rb2.Location = New-Object System.Drawing.Point(12, 50)
+$rb2.Size = New-Object System.Drawing.Size(150, 22)
+$txtMap = New-Object System.Windows.Forms.TextBox
+$txtMap.Location = New-Object System.Drawing.Point(164, 48); $txtMap.Size = New-Object System.Drawing.Size(56, 24)
+$txtMap.Text = 'D=E'
+$rb3 = New-Object System.Windows.Forms.RadioButton
+$rb3.Text = '全部放到一个目录：'; $rb3.Location = New-Object System.Drawing.Point(236, 50)
+$rb3.Size = New-Object System.Drawing.Size(146, 22)
+$txtRoot = New-Object System.Windows.Forms.TextBox
+$txtRoot.Location = New-Object System.Drawing.Point(384, 48); $txtRoot.Size = New-Object System.Drawing.Size(130, 24)
+$btnRoot = New-Object System.Windows.Forms.Button
+$btnRoot.Text = '…'; $btnRoot.Location = New-Object System.Drawing.Point(520, 47); $btnRoot.Size = New-Object System.Drawing.Size(30, 25)
+$lbDestHint = New-Object System.Windows.Forms.Label
+$lbDestHint.Text = '（用户文件始终还原到当前用户目录，这一项只影响自选文件夹和开发配置；找不到对应盘时会提示。）'
+$lbDestHint.Location = New-Object System.Drawing.Point(12, 78); $lbDestHint.Size = New-Object System.Drawing.Size(566, 20)
+$lbDestHint.ForeColor = $cDim
+foreach ($c in @($rb1, $rb2, $txtMap, $rb3, $txtRoot, $btnRoot, $lbDestHint)) { $grpDest.Controls.Add($c) }
+
+$chkApps = New-Object System.Windows.Forms.CheckBox
+$chkApps.Text = '迁移完成后用 winget 自动重装软件（很慢）'
+$chkApps.Location = New-Object System.Drawing.Point(618, 394); $chkApps.Size = New-Object System.Drawing.Size(310, 24)
+$pDst.Controls.Add($chkApps)
+$chkFix = New-Object System.Windows.Forms.CheckBox
+$chkFix.Text = '修正配置里的旧用户名路径'
+$chkFix.Location = New-Object System.Drawing.Point(618, 420); $chkFix.Size = New-Object System.Drawing.Size(310, 24)
+$chkFix.Checked = $true
+$pDst.Controls.Add($chkFix)
+$chkNoOv = New-Object System.Windows.Forms.CheckBox
+$chkNoOv.Text = '不覆盖新机上已有的同名文件'
+$chkNoOv.Location = New-Object System.Drawing.Point(618, 446); $chkNoOv.Size = New-Object System.Drawing.Size(310, 24)
+$pDst.Controls.Add($chkNoOv)
+
+$btnGo = New-Object System.Windows.Forms.Button
+$btnGo.Text = '开始迁移'; $btnGo.Location = New-Object System.Drawing.Point(16, 496)
+$btnGo.Size = New-Object System.Drawing.Size(118, 34); $btnGo.Enabled = $false
+$pDst.Controls.Add($btnGo)
+$btnCancel = New-Object System.Windows.Forms.Button
+$btnCancel.Text = '取消'; $btnCancel.Location = New-Object System.Drawing.Point(142, 496)
+$btnCancel.Size = New-Object System.Drawing.Size(76, 34); $btnCancel.Enabled = $false
+$pDst.Controls.Add($btnCancel)
+
+$prg = New-Object System.Windows.Forms.ProgressBar
+$prg.Location = New-Object System.Drawing.Point(228, 500); $prg.Size = New-Object System.Drawing.Size(696, 26)
+$prg.Minimum = 0; $prg.Maximum = 1000
+$pDst.Controls.Add($prg)
+
+$txtDstLog = New-Object System.Windows.Forms.TextBox
+$txtDstLog.Location = New-Object System.Drawing.Point(16, 538)
+$txtDstLog.Size = New-Object System.Drawing.Size(908, 146)
+$txtDstLog.Multiline = $true; $txtDstLog.ReadOnly = $true; $txtDstLog.ScrollBars = 'Vertical'
+$txtDstLog.BackColor = [System.Drawing.Color]::White
+$pDst.Controls.Add($txtDstLog)
+
+# ==================================================================
+#  日志
+# ==================================================================
+function Log-Src([string]$m) {
+    $txtSrcLog.AppendText(("[{0}] {1}{2}" -f (Get-Date -Format 'HH:mm:ss'), $m, [Environment]::NewLine))
+}
+function Log-Dst([string]$m) {
+    $txtDstLog.AppendText(("[{0}] {1}{2}" -f (Get-Date -Format 'HH:mm:ss'), $m, [Environment]::NewLine))
+}
+function Note([string]$m) { [void][System.Windows.Forms.MessageBox]::Show($m, $script:AppName) }
+
+# ==================================================================
+#  树形控件
+#
+#  节点 Tag 结构：
+#    Group    @{ Kind='Group';    Key='用户文件' }
+#    Item     @{ Kind='Item';     Cat=@{...}; Base='显示名' }
+#    DiskRoot @{ Kind='DiskRoot'; Src='D:\'; Rel='extra\D_root'; SkipNames=@(...); Base='磁盘 D' }
+#    Folder   @{ Kind='Folder';   Path='D:\x'; Base='x' }
+#    Dummy    @{ Kind='Dummy' }   占位，用来显示展开箭头
+# ==================================================================
+function New-DummyNode {
+    $n = New-Object System.Windows.Forms.TreeNode('正在读取…')
+    $n.Tag = @{ Kind = 'Dummy' }
+    return $n
+}
+
+function New-FolderNode {
+    param([string]$Path, [string]$Text)
+    $n = New-Object System.Windows.Forms.TreeNode($Text)
+    $n.Tag = @{ Kind = 'Folder'; Path = $Path; Base = $Text }
+    # 这里**故意不去探测**有没有子目录。
+    # 探测的话，每建一个节点就要访问一次磁盘；展开一个含 N 个子目录的
+    # 文件夹就是 N 次磁盘访问，大目录会卡死。统一挂个占位符，真展开时
+    # 发现是空的再显示「（这个文件夹里没有子文件夹）」，代价小得多。
+    [void]$n.Nodes.Add((New-DummyNode))
+    return $n
+}
+
+function Get-ChildNodes($node) {
+    $kids = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($c in $node.Nodes) {
+        if ($c.Tag['Kind'] -eq 'Dummy') { continue }
+        $kids.Add($c)
+    }
+    return , $kids
+}
+
+# 递归把勾选状态应用到所有子孙
+function Set-NodeTreeChecked($node, [bool]$state) {
+    foreach ($c in $node.Nodes) {
+        if ($c.Tag['Kind'] -eq 'Dummy') { continue }
+        if ($c.Checked -ne $state) { $c.Checked = $state }
+        Set-NodeTreeChecked $c $state
+    }
+}
+
+# 计算一个节点自己的勾选状态（只看直接子节点），并刷新分类文本
+function Update-NodeState($node) {
+    $kids = Get-ChildNodes $node
+    $tot = $kids.Count
+    $on  = 0
+    foreach ($c in $kids) { if ($c.Checked) { $on++ } }
+
+    if ($node.Tag['Kind'] -eq 'Group') {
+        $key = $node.Tag['Key']
+        $node.Text = "$key          （已选 $on / $tot）"
+        if ($tot -eq 0) { $node.Checked = $false } else { $node.Checked = ($on -eq $tot) }
+    } elseif ($tot -gt 0) {
+        $node.Checked = ($on -eq $tot)
+    }
+}
+
+# 由下往上把所有祖先的勾选状态重算一遍
+function Refresh-Ancestors($node) {
+    $p = $node.Parent
+    while ($p) {
+        Update-NodeState $p
+        $p = $p.Parent
+    }
+}
+
+# 展开时按需读取子文件夹
+function Expand-Node {
+    param($node)
+    if ($node.Nodes.Count -eq 0) { return }
+    if ($node.Nodes[0].Tag['Kind'] -ne 'Dummy') { return }
+
+    $kind = $node.Tag['Kind']
+    $path = ''
+    $skip = @()
+    if ($kind -eq 'Item') {
+        $path = $node.Tag['Cat']['Src']
+    } elseif ($kind -eq 'DiskRoot') {
+        $path = $node.Tag['Src']
+        if ($node.Tag['SkipNames']) { $skip = $node.Tag['SkipNames'] }
+    } elseif ($kind -eq 'Folder') {
+        $path = $node.Tag['Path']
+    } else {
+        return
+    }
+
+    $wasChecked = $node.Checked
+    # 展开前先确认路径在不在，能给个明确的提示而不是一个空节点
+    if (-not (Test-Path -LiteralPath $path)) {
+        $node.Nodes.Clear()
+        $miss = New-Object System.Windows.Forms.TreeNode("（找不到：$path）")
+        $miss.Tag = @{ Kind = 'Dummy' }
+        $miss.ForeColor = [System.Drawing.Color]::Red
+        [void]$node.Nodes.Add($miss)
+        Log-Src "找不到路径：$path"
+        return
+    }
+
+    $node.Nodes.Clear()
+    $guard = $script:TreeGuard
+    $script:TreeGuard = $true
+    try {
+        foreach ($d in (Get-VisibleSubDirs -Path $path -Skip $skip)) {
+            $child = New-FolderNode $d.FullName $d.Name
+            [void]$node.Nodes.Add($child)
+            if ($wasChecked) { $child.Checked = $true }
+        }
+    } finally {
+        $script:TreeGuard = $guard
+    }
+
+    if ($node.Nodes.Count -eq 0) {
+        $msg = '（这个文件夹里没有子文件夹）'
+        if ($script:LastDirError) { $msg = '（读取失败：' + $script:LastDirError + '）' }
+        $empty = New-Object System.Windows.Forms.TreeNode($msg)
+        $empty.Tag = @{ Kind = 'Dummy' }
+        $empty.ForeColor = $cDim
+        [void]$node.Nodes.Add($empty)
+        if ($script:LastDirError) { Log-Src "读取失败 $path ：$($script:LastDirError)" }
+    }
+}
+
+# 收集要迁移的节点。
+#   · 勾着、且子节点也全勾着（或还没展开）→ 整个收下，只发一条记录
+#   · 勾着、但有子节点被取消勾选 → 下钻，只收集被勾的那几个
+#   · 自己没勾 → 不收集自己，但继续往下找有没有勾着的子孙
+function Collect-CheckedNodes {
+    $out   = New-Object 'System.Collections.Generic.List[object]'
+    $stack = New-Object 'System.Collections.Generic.Stack[object]'
+    foreach ($g in $treeSrc.Nodes) {
+        foreach ($c in $g.Nodes) { $stack.Push($c) }
+    }
+    while ($stack.Count -gt 0) {
+        $n = $stack.Pop()
+        if ($null -eq $n.Tag) { continue }
+        if ($n.Tag['Kind'] -eq 'Dummy') { continue }
+
+        $kids = Get-ChildNodes $n
+
+        if ($n.Checked) {
+            $allOn = $true
+            foreach ($k in $kids) { if (-not $k.Checked) { $allOn = $false; break } }
+            if ($kids.Count -eq 0 -or $allOn) { $out.Add($n); continue }
+        }
+        foreach ($k in $kids) { $stack.Push($k) }
+    }
+    return , $out
+}
+
+# 树节点 → 后台用的「源路径 / 包内路径」
+function Node-ToPrepItem($node) {
+    $k = $node.Tag['Kind']
+    if ($k -eq 'Item') {
+        $cat = $node.Tag['Cat']
+        return @{ Type = $cat['Type']; Src = $cat['Src']; Rel = $cat['Rel']; SysKey = $cat['SysKey'] }
+    }
+    if ($k -eq 'DiskRoot') {
+        return @{ Type = 'Dir'; Src = $node.Tag['Src']; Rel = $node.Tag['Rel']; SysKey = '' }
+    }
+    if ($k -eq 'Folder') {
+        $p = $node.Tag['Path']
+        return @{ Type = 'Dir'; Src = $p; Rel = "extra\$(Safe-Name $p)"; SysKey = '' }
+    }
+    return $null
+}
+
+# 树节点 → 给新机看的清单条目
+function Node-ToInvItem($node) {
+    $k = $node.Tag['Kind']
+    if ($k -eq 'Item') {
+        $cat = $node.Tag['Cat']
+        return @{ id = $cat['Id']; group = '已选内容'; label = $cat['Label']
+                  rel = $cat['Rel']; src = $cat['Src']; size = 0 }
+    }
+    if ($k -eq 'DiskRoot') {
+        return @{ id = "disk.$($node.Tag['Rel'])"; group = '已选内容'
+                  label = "$($node.Tag['Base']) 整个盘"
+                  rel = $node.Tag['Rel']; src = $node.Tag['Src']; size = 0 }
+    }
+    if ($k -eq 'Folder') {
+        $p = $node.Tag['Path']
+        return @{ id = "dyn.$(Safe-Name $p)"; group = '已选内容'; label = $p
+                  rel = "extra\$(Safe-Name $p)"; src = $p; size = 0 }
+    }
+    return $null
+}
+
+# ==================================================================
+#  填树 / 重算大小
+# ==================================================================
+function Fill-TreeSource {
+    $script:Cats = Get-Catalog
+    $treeSrc.BeginUpdate()
+    $treeSrc.Nodes.Clear()
+    $script:NodeById = @{}
+
+    $guard = $script:TreeGuard
+    $script:TreeGuard = $true
+    try {
+        foreach ($grp in $script:Cats) {
+            $gNode = New-Object System.Windows.Forms.TreeNode("$($grp.Group)          （已选 0 / 0）")
+            $gNode.Tag = @{ Kind = 'Group'; Key = $grp.Group }
+            $gNode.NodeFont = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
+
+            foreach ($cat in $grp.Items) {
+                $iNode = New-Object System.Windows.Forms.TreeNode([string]$cat['Label'])
+                if ($cat['Type'] -eq 'DiskRoot') {
+                    $iNode.Tag = @{ Kind = 'DiskRoot'; Src = $cat['Src']; Rel = $cat['Rel']
+                                    SkipNames = $cat['SkipNames']; Base = [string]$cat['Label'] }
+                    [void]$iNode.Nodes.Add((New-DummyNode))          # 一定有子内容，直接给箭头
+                } else {
+                    $iNode.Tag = @{ Kind = 'Item'; Cat = $cat; Base = [string]$cat['Label'] }
+                    if ($cat['Type'] -eq 'Dir' -and (Test-HasSubDir $cat['Src'])) {
+                        [void]$iNode.Nodes.Add((New-DummyNode))
+                    }
+                    $script:NodeById[$cat['Id']] = $iNode
+                }
+                [void]$gNode.Nodes.Add($iNode)
+            }
+            [void]$treeSrc.Nodes.Add($gNode)
+        }
+        # 默认勾选：整盘节点不勾（体积太大），其余全勾
+        foreach ($g in $treeSrc.Nodes) {
+            foreach ($c in $g.Nodes) {
+                if ($c.Tag['Kind'] -eq 'DiskRoot') { $c.Checked = $false }
+                else { $c.Checked = $true }
+            }
+        }
+    } finally {
+        $script:TreeGuard = $guard
+    }
+    foreach ($g in $treeSrc.Nodes) { Update-NodeState $g }
+    $treeSrc.EndUpdate()
+
+    # 分类展开，并且把每块盘的**第一层文件夹直接列出来**。
+    #
+    # 这一步很关键：以前磁盘节点是懒加载的，要用户自己去点那个小小的
+    # 加号才展开，结果就是「看不到磁盘下的文件夹、选不了」。
+    # 实测每块盘第一层只有十来个文件夹（D 盘 15 个、Z 盘 13 个），
+    # 一次列出来几乎不花时间，就不该让用户多点一下。
+    # 更深层仍然按需展开，避免遍历整块盘。
+    $treeSrc.BeginUpdate()
+    try {
+        foreach ($g in $treeSrc.Nodes) {
+            $g.Expand()
+            foreach ($c in $g.Nodes) {
+                if ($c.Tag['Kind'] -eq 'DiskRoot') {
+                    try { $c.Expand() } catch {
+                        Log-Src ("展开 " + $c.Text + " 失败：" + $_.Exception.Message)
+                    }
+                }
+            }
+        }
+    } finally {
+        $treeSrc.EndUpdate()
+    }
+
+    Start-SizeScan
+}
+
+function Start-SizeScan {
+    if (-not $script:Cats) { return }
+    $sub = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($grp in $script:Cats) {
+        foreach ($c in $grp.Items) {
+            if ($c['Type'] -eq 'Sys')      { continue }
+            if ($c['Type'] -eq 'DiskRoot') { continue }   # 整盘大小没意义，还特别慢
+            $sub.Add(@{ Id = $c['Id']; Src = $c['Src']; Type = $c['Type'] })
+        }
+    }
+    $script:State.ItemSizes.Clear()
+    $script:SizeFlag.Done = $false
+    $script:SizesFilled = $false
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript($SizeCode)
+    [void]$ps.AddArgument($sub)
+    [void]$ps.AddArgument($script:State.ItemSizes)
+    [void]$ps.AddArgument($script:SizeFlag)
+    $script:SizePs = $ps
+    [void]$ps.BeginInvoke()
+}
+
+# ==================================================================
+#  旧机：启动 / 停止服务
+# ==================================================================
+function Start-SourceServer {
+    if (-not $treeSrc.Nodes.Count) { Note '还没有加载内容。'; return }
+
+    $nodes = Collect-CheckedNodes
+    if ($nodes.Count -eq 0) { Note '至少勾选一项。'; return }
+
+    $st = $script:State
+    $st.Stop = $false; $st.PrepDone = $false; $st.Fatal = $null
+    $st.FileCount = 0; $st.TotalBytes = 0; $st.FileLines = $null; $st.Map = $null
+    $st.Code = (Get-Random -Minimum 100000 -Maximum 999999).ToString()
+
+    Log-Src ("已勾选 {0} 项，正在准备…" -f $nodes.Count)
+    Remove-Item -LiteralPath $script:StageDir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $script:StageDir | Out-Null
+
+    $prepItems = New-Object 'System.Collections.Generic.List[object]'
+    $invItems  = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($n in $nodes) {
+        $p = Node-ToPrepItem $n
+        if (-not $p) { continue }
+        if ($p.Type -eq 'Sys') {
+            $out = Join-Path $script:StageDir "sys\$($p.SysKey)"
+            Log-Src "导出：$($n.Text)"
+            try { Export-SysItem -Key $p.SysKey -OutDir $out }
+            catch { Log-Src "  失败：$($_.Exception.Message)" }
+            if (Test-Path -LiteralPath $out) {
+                $prepItems.Add(@{ Type = 'Dir'; Src = $out; Rel = "sys\$($p.SysKey)" })
+            }
+        } else {
+            $prepItems.Add(@{ Type = $p.Type; Src = $p.Src; Rel = $p.Rel })
+        }
+        $iv = Node-ToInvItem $n
+        if ($iv) {
+            $sz = [long]0
+            if ($n.Tag['Kind'] -eq 'Item') {
+                $cid = $n.Tag['Cat']['Id']
+                if ($st.ItemSizes.ContainsKey($cid)) { $sz = [long]$st.ItemSizes[$cid] }
+            }
+            $iv.size = $sz
+            $invItems.Add($iv)
+        }
+    }
+    $st.Items = $invItems
+    if ($prepItems.Count -eq 0) { Note '没有可迁移的内容。'; return }
+
+    # 后台整理文件清单
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript($PrepCode)
+    [void]$ps.AddArgument($st)
+    [void]$ps.AddArgument($prepItems)
+    $script:PrepPs = $ps
+    $script:PrepHandle = $ps.BeginInvoke()
+    Log-Src '正在统计文件清单（目录很大时要等一会儿）…'
+    $btnStart.Enabled = $false
+
+    # 放行防火墙 + 登记端口（退出时按这个端口删规则）
+    $port = $script:DefPort
+    $script:ActivePort = $port
+    Register-Instance $port
+    try { & netsh http delete urlacl url="http://+:$port/" 2>$null | Out-Null } catch { }
+    try { & netsh http add urlacl url="http://+:$port/" user="s-1-1-0" 2>$null | Out-Null } catch { }
+    try {
+        & netsh advfirewall firewall delete rule name="PCMigrate-$port" 2>$null | Out-Null
+        & netsh advfirewall firewall add rule name="PCMigrate-$port" dir=in action=allow protocol=TCP localport=$port 2>$null | Out-Null
+    } catch { }
+
+    $ps2 = [powershell]::Create()
+    [void]$ps2.AddScript($ServerCode)
+    [void]$ps2.AddArgument($st)
+    [void]$ps2.AddArgument($port)
+    $script:ServerPs = $ps2
+    $script:ServerHandle = $ps2.BeginInvoke()
+    Start-Sleep -Milliseconds 800
+
+    if ($st.Fatal) {
+        Log-Src "服务启动失败：$($st.Fatal)"
+        Note "服务启动失败：`n$($st.Fatal)`n`n端口 $port 可能已被别的程序占用。"
+        return
+    }
+    if (-not $st.Listening) { Log-Src '服务未能监听。'; return }
+
+    $ips = Get-LocalIPs
+    $ipTxt = if ($ips.Count) { $ips -join '  或  ' } else { '（没检测到局域网 IP）' }
+    $lbSrcInfo.Text = "本机 IP：$ipTxt      端口：$port      配对码：$($st.Code)"
+    $lbSrcInfo.ForeColor = $cAcc
+    $lbSrcInfo.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 12, [System.Drawing.FontStyle]::Bold)
+    Log-Src "服务已启动，端口 $port，配对码 $($st.Code)"
+    Log-Src "在新机上输入 IP（$ipTxt）和配对码，然后点连接"
+    $btnStopS.Enabled = $true
+}
+
+function Stop-SourceServer {
+    $st = $script:State
+    $st.Stop = $true
+    if ($st.Listener) { try { $st.Listener.Close() } catch { } }
+    Start-Sleep -Milliseconds 500
+    foreach ($pair in @(@($script:ServerPs, $script:ServerHandle), @($script:PrepPs, $script:PrepHandle))) {
+        if ($pair[0]) {
+            try { $pair[0].EndInvoke($pair[1]) | Out-Null } catch { }
+            try { $pair[0].Dispose() } catch { }
+        }
+    }
+    $script:ServerPs = $null; $script:PrepPs = $null
+    $btnStart.Enabled = $true; $btnStopS.Enabled = $false
+    $lbSrcInfo.Text = '已停止。'
+    $lbSrcInfo.ForeColor = [System.Drawing.Color]::Black
+    $lbSrcInfo.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
+    Log-Src '服务已停止'
+}
+
+# ==================================================================
+#  新机：连接 / 迁移
+# ==================================================================
+function Http-Json([string]$url) {
+    $rq = [System.Net.HttpWebRequest]::Create($url)
+    $rq.Timeout = 15000; $rq.KeepAlive = $false
+    $rs = $rq.GetResponse()
+    $sr = New-Object System.IO.StreamReader($rs.GetResponseStream(), [System.Text.Encoding]::UTF8)
+    $txt = $sr.ReadToEnd()
+    $sr.Dispose(); $rs.Dispose()
+    return ($txt | ConvertFrom-Json)
+}
+
+function Fill-TargetList($inv) {
+    $lvDst.BeginUpdate(); $lvDst.Items.Clear(); $lvDst.Groups.Clear()
+    $groups = @{}
+    foreach ($it in $inv.items) {
+        $g = [string]$it.group
+        if (-not $groups.ContainsKey($g)) {
+            $lg = New-Object System.Windows.Forms.ListViewGroup -ArgumentList $g, $g
+            $lvDst.Groups.Add($lg) | Out-Null
+            $groups[$g] = $lg
+        }
+        $li = New-Object System.Windows.Forms.ListViewItem([string]$it.label)
+        $li.SubItems.Add('…') | Out-Null
+        $li.Group = $groups[$g]
+        $li.Tag = [string]$it.id
+        $li.Checked = $true
+        $lvDst.Items.Add($li) | Out-Null
+    }
+    $lvDst.EndUpdate()
+}
+
+function Refresh-TargetSizes([string]$ip, [int]$port, [string]$code) {
+    try {
+        $r = Http-Json "http://$ip`:$port/api/sizes?code=$code"
+        if ($r.ready) { $script:SizesReady = $true }
+        # 大小表的键带点号（如 extra.disk.D_x），必须用 Properties 索引，
+        # 用动态成员访问（sizes 后面直接跟 $id）取不到值。
+        $props = @($r.sizes.PSObject.Properties)
+        foreach ($li in $lvDst.Items) {
+            $id = [string]$li.Tag
+            foreach ($p in $props) {
+                if ($p.Name -eq $id) {
+                    $v = [long]$p.Value
+                    if ($v -gt 0) { $li.SubItems[1].Text = FS $v }
+                    break
+                }
+            }
+        }
+    } catch { }
+}
+
+function Build-DestMap {
+    $m = @{}
+    foreach ($li in $lvDst.Items) {
+        if (-not $li.Checked) { continue }
+        $rel = [string]$li.Tag
+        if ($rel -notlike 'extra\*') { continue }
+        $meta = $script:InvMap[$rel]
+        if (-not $meta) { continue }
+        $alias = $rel.Substring(6)
+        $base  = [string]$meta.src
+        if ($rb2.Checked -and $txtMap.Text -match '^\s*([A-Za-z])\s*=\s*([A-Za-z])') {
+            $ob = $Matches[1].ToUpper(); $nb = $Matches[2].ToUpper()
+            if (($base.Substring(0,1)).ToUpper() -eq $ob) { $base = "$nb`:" + $base.Substring(2) }
+        } elseif ($rb3.Checked -and $txtRoot.Text.Trim()) {
+            $base = Join-Path $txtRoot.Text.Trim() $alias
+        }
+        $m[$rel] = @{ Base = $base }
+    }
+    return $m
+}
+
+function Resolve-Dest([string]$rel, $destMap, [string]$oldUser) {
+    $p = "users\$oldUser\"
+    if ($rel.StartsWith($p)) { return (Join-Path $script:Home $rel.Substring($p.Length)) }
+    if ($rel -like 'sys\*')  { return (Join-Path $script:TempSys $rel) }
+    $best = $null; $bestLen = -1
+    foreach ($k in $destMap.Keys) {
+        if ($rel -eq $k) { return $destMap[$k].Base }
+        if ($rel.StartsWith($k + '\') -and $k.Length -gt $bestLen) { $best = $k; $bestLen = $k.Length }
+    }
+    if ($best) { return (Join-Path $destMap[$best].Base $rel.Substring($best.Length + 1)) }
+    return $null
+}
+
+function Start-Transfer {
+    $ip = $txtIP.Text.Trim()
+    $port = 0
+    if (-not [int]::TryParse($txtPort.Text.Trim(), [ref]$port)) { Note '端口号不对。'; return }
+    $code = $txtCode.Text.Trim()
+    $st = $script:State
+    if (-not $script:InvMap) { Note '还没连接旧机。'; return }
+
+    $destMap = Build-DestMap
+    $bad = @()
+    foreach ($k in @($destMap.Keys)) {
+        if (-not (Test-Drive $destMap[$k].Base)) {
+            $bad += "$($script:InvMap[$k].src)  →  $($destMap[$k].Base)"
+            $destMap.Remove($k)
+        }
+    }
+    if ($bad.Count) {
+        Note ("下面这些自选文件夹在新机上找不到落点：`n`n" + ($bad -join "`n") +
+              "`n`n请在下方选「盘符映射」或「全部放到一个目录」，然后重新点开始迁移。")
+        Log-Dst '已中止：自选文件夹的目标盘不存在。'
+        return
+    }
+
+    $btnGo.Enabled = $false; $btnCancel.Enabled = $true
+    $st.Stop = $false
+
+    Log-Dst '正在等待旧机整理文件清单…'
+    $ready = $false
+    for ($i = 0; $i -lt 720; $i++) {
+        try {
+            $s = Http-Json "http://$ip`:$port/api/status?code=$code"
+            if ($s.ready) { $ready = $true; break }
+            $lbDstInfo.Text = "旧机整理中… 已统计 $($s.files) 个文件"
+        } catch { }
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 500
+        if ($st.Stop) { break }
+    }
+    if (-not $ready) {
+        Log-Dst '等待超时或已取消。'
+        $btnGo.Enabled = $true; $btnCancel.Enabled = $false; return
+    }
+    Log-Dst '清单就绪，正在取文件列表…'
+
+    $rq = [System.Net.HttpWebRequest]::Create("http://$ip`:$port/api/files?code=$code")
+    $rq.Timeout = 180000; $rq.ReadWriteTimeout = 600000; $rq.KeepAlive = $false
+    $rs = $rq.GetResponse()
+    $sr = New-Object System.IO.StreamReader($rs.GetResponseStream(), [System.Text.Encoding]::UTF8)
+
+    $jobs = New-Object 'System.Collections.Generic.List[object]'
+    $total = [long]0
+    $null = $sr.ReadLine()          # 第一行是条数
+    while ($null -ne ($line = $sr.ReadLine())) {
+        if (-not $line) { continue }
+        # 每行格式：序号 \t 大小 \t 相对路径
+        $parts = $line -split "`t", 3
+        if ($parts.Count -lt 3) { continue }
+        $idx  = 0
+        if (-not [int]::TryParse($parts[0], [ref]$idx)) { continue }
+        $size = [long]$parts[1]
+        $rel  = $parts[2]
+        $dest = Resolve-Dest $rel $destMap $script:OldUserCache
+        if (-not $dest) { continue }
+        $jobs.Add(@{ Rel = $rel; Idx = $idx; Size = $size; Dest = $dest })
+        $total += $size
+    }
+    $sr.Dispose(); $rs.Dispose()
+
+    if ($jobs.Count -eq 0) {
+        Log-Dst '没有匹配到文件。'
+        $btnGo.Enabled = $true; $btnCancel.Enabled = $false; return
+    }
+    Log-Dst ("待传输 {0} 个文件，共 {1}" -f $jobs.Count, (FS $total))
+
+    $script:DownJobs  = $jobs
+    $script:DownTotal = $total
+    $st.Done = 0; $st.Bytes = 0; $st.Failed = 0; $st.Finished = $false; $st.Index = 0
+    $st.Errors = New-Object 'System.Collections.Generic.List[string]'
+
+    Remove-Item -LiteralPath $script:TempSys -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $script:TempSys | Out-Null
+
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript($DownCode)
+    [void]$ps.AddArgument($st)
+    [void]$ps.AddArgument($jobs)
+    [void]$ps.AddArgument($port)
+    [void]$ps.AddArgument($ip)
+    [void]$ps.AddArgument($code)
+    $script:DownPs = $ps
+    $script:DownHandle = $ps.BeginInvoke()
+}
+
+# ==================================================================
+#  新机本机还原
+# ==================================================================
+function Apply-Local([string]$oldUser) {
+    $root = $script:TempSys
+    Log-Dst '--- 开始本机还原 ---'
+
+    $wifi = Join-Path $root 'sys\wifi'
+    if (Test-Path $wifi) {
+        $ok = 0
+        Get-ChildItem "$wifi\*.xml" -ErrorAction SilentlyContinue | ForEach-Object {
+            & netsh wlan add profile "filename=$($_.FullName)" user=all 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $ok++ }
+        }
+        Log-Dst "Wi-Fi：已导入 $ok 个"
+    }
+
+    $envCsv = Join-Path $root 'sys\env\user-env.csv'
+    if (Test-Path $envCsv) {
+        $skip = @('TEMP','TMP','USERPROFILE','APPDATA','LOCALAPPDATA','HOMEPATH','HOMEDRIVE','USERNAME','USERDOMAIN')
+        $n = 0
+        Import-Csv $envCsv | ForEach-Object {
+            if ($_.Name -and $skip -notcontains $_.Name) {
+                try { [Environment]::SetEnvironmentVariable($_.Name, $_.Value, 'User'); $n++ } catch { }
+            }
+        }
+        Log-Dst "环境变量：已还原 $n 项（重新登录后生效）"
+    }
+
+    $hosts = Join-Path $root 'sys\hosts\hosts'
+    if (Test-Path $hosts) {
+        $t = "$env:WINDIR\System32\drivers\etc\hosts"
+        Copy-Item $t "$t.bak-$(Get-Date -Format yyyyMMddHHmm)" -Force -ErrorAction SilentlyContinue
+        Copy-Item $hosts $t -Force -ErrorAction SilentlyContinue
+        Log-Dst 'hosts：已还原（原文件已备份）'
+    }
+
+    $pc = Join-Path $root 'sys\printers'
+    if (Test-Path $pc) {
+        $pf = Join-Path $pc 'printer-ports.csv'
+        if (Test-Path $pf) {
+            Import-Csv $pf | Where-Object { $_.Protocol -eq 'TCP' -and $_.PrinterHostAddress } | ForEach-Object {
+                try {
+                    if (-not (Get-PrinterPort -Name $_.Name -ErrorAction SilentlyContinue)) {
+                        Add-PrinterPort -Name $_.Name -PrinterHostAddress $_.PrinterHostAddress -ErrorAction Stop
+                        Log-Dst "打印机端口：$($_.Name)"
+                    }
+                } catch { Log-Dst "端口失败 $($_.Name)：$($_.Exception.Message)" }
+            }
+        }
+        $prf = Join-Path $pc 'printers.csv'
+        if (Test-Path $prf) {
+            Import-Csv $prf | ForEach-Object {
+                try {
+                    Add-Printer -Name $_.Name -DriverName $_.DriverName -PortName $_.PortName -ErrorAction Stop
+                    Log-Dst "打印机：$($_.Name)"
+                } catch { Log-Dst "打印机失败 $($_.Name)（多半要先装驱动）" }
+            }
+        }
+    }
+
+    $tk = Join-Path $root 'sys\tasks'
+    if (Test-Path $tk) {
+        $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $n = 0
+        Get-ChildItem "$tk\*.xml" -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                $xml = Get-Content $_.FullName -Raw
+                $xml = $xml -replace 'S-1-5-21-\d+-\d+-\d+-\d+', $sid
+                Register-ScheduledTask -Xml $xml -TaskName ([IO.Path]::GetFileNameWithoutExtension($_.Name)) `
+                    -Force -ErrorAction Stop | Out-Null
+                $n++
+            } catch { Log-Dst "计划任务失败 $($_.Name)：$($_.Exception.Message)" }
+        }
+        Log-Dst "计划任务：已注册 $n 个"
+    }
+
+    $fo = Join-Path $root 'sys\fonts'
+    if (Test-Path (Join-Path $fo 'user-fonts.csv')) {
+        $ft = "$env:LOCALAPPDATA\Microsoft\Windows\Fonts"
+        New-Item -ItemType Directory -Force -Path $ft | Out-Null
+        Copy-Item "$fo\*.ttf","$fo\*.otf","$fo\*.ttc" $ft -Force -ErrorAction SilentlyContinue
+        Log-Dst '字体：文件已复制（注销重登后生效）'
+    }
+
+    $nv = Join-Path $root 'sys\net'
+    if (Test-Path $nv) {
+        $md = Join-Path $nv 'mapped-drives.csv'
+        if (Test-Path $md) {
+            Import-Csv $md | ForEach-Object { Log-Dst "旧机映射盘：$($_.LocalPath) → $($_.RemotePath)（需手动重新映射）" }
+        }
+        $dn = Join-Path $nv 'dns-servers.csv'
+        if (Test-Path $dn) {
+            Import-Csv $dn | ForEach-Object { Log-Dst "旧机 DNS：$($_.InterfaceAlias) = $($_.ServerAddresses)" }
+        }
+    }
+
+    $dr = Join-Path $root 'sys\drivers'
+    if (Test-Path $dr) {
+        try {
+            & pnputil /add-driver "$dr\*.inf" /subdirs /install 2>$null |
+                Out-File "$env:TEMP\pcmigrate-drivers.log"
+            Log-Dst '驱动：已尝试导入（日志 %TEMP%\pcmigrate-drivers.log）'
+        } catch { Log-Dst "驱动导入失败：$($_.Exception.Message)" }
+    }
+
+    if (Test-Path (Join-Path $root 'sys\license')) {
+        Log-Dst "授权信息：已保存到 $root\sys\license\"
+    }
+
+    if ($chkFix.Checked -and $oldUser -and $oldUser -ne $script:User) {
+        $roam = Join-Path $script:Home 'AppData\Roaming'
+        if (Test-Path $roam) {
+            $ext = @('.json','.js','.xml','.config','.ini','.txt','.cfg','.properties','.yml','.yaml','.toml','.env')
+            $hits = 0
+            Get-ChildItem -LiteralPath $roam -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Length -lt 1MB -and $ext -contains $_.Extension.ToLower() } | ForEach-Object {
+                    try {
+                        $raw = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction Stop
+                        if ($raw -match [regex]::Escape("Users\$oldUser")) {
+                            Set-Content -LiteralPath $_.FullName -NoNewline -ErrorAction Stop `
+                                -Value ($raw -replace [regex]::Escape("Users\$oldUser"), "Users\$($script:User)")
+                            $hits++
+                        }
+                    } catch { }
+                }
+            Log-Dst "配置路径修正：改了 $hits 个文件"
+        }
+    }
+
+    $apps = Join-Path $root 'sys\apps'
+    $wj = Join-Path $apps 'winget.json'
+    if (Test-Path $wj) {
+        if ($chkApps.Checked -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+            Log-Dst '开始用 winget 批量重装软件（很慢，请耐心等）…'
+            & winget import -i $wj --accept-package-agreements --accept-source-agreements 2>&1 |
+                ForEach-Object { Log-Dst "  $_" }
+            Log-Dst 'winget 批量安装结束'
+        } else {
+            Log-Dst '软件清单已保存，可稍后手动执行：'
+            Log-Dst "  winget import -i `"$wj`""
+        }
+    }
+
+    Log-Dst '--- 本机还原结束 ---'
+    Log-Dst '还需手动处理：Windows/Office 重新登录激活；浏览器书签靠账号同步；商店应用需自行重装。'
+}
+
+# ==================================================================
+#  定时器：刷新界面
+# ==================================================================
+$script:SizesReady = $false
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 500
+$timer.Add_Tick({
+    $st = $script:State
+
+    # 旧机：回填各项大小
+    if ($script:SizeFlag.Done) {
+        $st.SizeDone = $true
+        if (-not $script:SizesFilled) {
+            $script:SizesFilled = $true
+            foreach ($k in @($script:NodeById.Keys)) {
+                $node = $script:NodeById[$k]
+                if (-not $node) { continue }
+                $v = if ($st.ItemSizes.ContainsKey($k)) { [long]$st.ItemSizes[$k] } else { 0 }
+                $base = [string]$node.Tag['Base']
+                if (-not $base) { $base = $node.Text }
+                if ($v -gt 0) { $node.Text = "$base    —    $(FS $v)" }
+                else          { $node.Text = $base }
+            }
+            foreach ($g in $treeSrc.Nodes) { Update-NodeState $g }
+        }
+    }
+
+    # 旧机：准备进度 / 服务状态
+    if ($pSrc.Visible -and $st.Listening) {
+        if (-not $st.PrepDone) {
+            $lbSrcStatus.Text = '正在统计要传输的文件…'
+        } else {
+            $lbSrcStatus.Text = ("已就绪：{0} 个文件，共 {1}；已发送 {2} 个文件" -f
+                $st.FileCount, (FS $st.TotalBytes), $st.Served)
+        }
+        if ($script:PrepHandle -and $script:PrepPs -and $script:PrepHandle.IsCompleted) {
+            try { $script:PrepPs.EndInvoke($script:PrepHandle) } catch { }
+            $script:PrepPs.Dispose(); $script:PrepPs = $null; $script:PrepHandle = $null
+            if ($st.FileCount -eq 0) { Log-Src '警告：清单是 0 个文件，检查一下勾选项。' }
+            else { Log-Src ("清单就绪：{0} 个文件，共 {1}" -f $st.FileCount, (FS $st.TotalBytes)) }
+        }
+    }
+
+    # 新机：回填各项大小
+    if ($pDst.Visible -and -not $script:SizesReady -and $script:ConnIP) {
+        Refresh-TargetSizes $script:ConnIP $script:ConnPort $script:ConnCode
+    }
+
+    # 新机：传输进度
+    if ($pDst.Visible -and $script:DownPs) {
+        $tot = $script:DownTotal
+        $pct = if ($tot -gt 0) { [int](1000.0 * ($st.Bytes / $tot)) } else { 0 }
+        if ($pct -gt 1000) { $pct = 1000 }
+        if ($pct -lt 0) { $pct = 0 }
+        $prg.Value = $pct
+        $lbDstInfo.Text = ("{0} / {1} 个文件`n已传 {2} / {3}" -f $st.Done, $script:DownJobs.Count, (FS $st.Bytes), (FS $tot))
+        if ($script:DownHandle -and $script:DownHandle.IsCompleted) {
+            try { $script:DownPs.EndInvoke($script:DownHandle) } catch { }
+            $script:DownPs.Dispose(); $script:DownPs = $null; $script:DownHandle = $null
+            $prg.Value = 1000
+            Log-Dst ("传输结束：成功 {0} 个，失败 {1} 个" -f $st.Done, $st.Failed)
+            if ($st.Errors -and $st.Errors.Count) {
+                $n = 0
+                foreach ($e in $st.Errors) { $n++; if ($n -le 30) { Log-Dst "  ! $e" } }
+                if ($st.Errors.Count -gt 30) { Log-Dst ("  … 另有 {0} 条" -f ($st.Errors.Count - 30)) }
+            }
+            try { Apply-Local $script:OldUserCache } catch { Log-Dst "还原出错：$($_.Exception.Message)" }
+            $btnGo.Enabled = $true; $btnCancel.Enabled = $false
+            Note '迁移完成，详情见窗口下方日志。'
+        }
+    }
+})
+$timer.Start()
+
+# ==================================================================
+#  事件
+# ==================================================================
+# 勾选联动：勾自己连带子孙；状态变了再往上修正祖先
+$treeSrc.Add_AfterCheck({
+    param($sender, $e)
+    if ($script:TreeGuard) { return }
+    if ($null -eq $e.Node.Tag) { return }
+    if ($e.Node.Tag['Kind'] -eq 'Dummy') { return }
+    $script:TreeGuard = $true
+    try {
+        Set-NodeTreeChecked $e.Node $e.Node.Checked
+        Refresh-Ancestors $e.Node
+    } finally {
+        $script:TreeGuard = $false
+    }
+})
+
+$treeSrc.Add_BeforeExpand({
+    param($sender, $e)
+    try {
+        Expand-Node $e.Node
+    } catch {
+        # 不能再默默吞掉了：展开失败必须让用户看到
+        Log-Src ("展开失败：" + $e.Node.Text + " —— " + $_.Exception.Message)
+        try {
+            $e.Node.Nodes.Clear()
+            $err = New-Object System.Windows.Forms.TreeNode('（展开出错：' + $_.Exception.Message + '）')
+            $err.Tag = @{ Kind = 'Dummy' }
+            $err.ForeColor = [System.Drawing.Color]::Red
+            [void]$e.Node.Nodes.Add($err)
+        } catch { }
+    }
+})
+
+# 双击一个节点：目录类的就展开 / 折叠（勾选还是靠点勾选框）
+$treeSrc.Add_NodeMouseDoubleClick({
+    param($sender, $e)
+    try {
+        $k = $e.Node.Tag['Kind']
+        if ($k -eq 'Group' -or $k -eq 'DiskRoot' -or $k -eq 'Folder' -or $k -eq 'Item') {
+            if ($e.Node.Nodes.Count -gt 0) {
+                if ($e.Node.IsExpanded) { $e.Node.Collapse() } else { $e.Node.Expand() }
+            }
+        }
+    } catch { }
+})
+
+$btnSrc.Add_Click({
+    $pSrc.Visible = $true; $pSrc.BringToFront(); $pMode.Visible = $false
+    if (-not $script:Cats) {
+        Log-Src '正在扫描磁盘和用户目录…'
+        try { Fill-TreeSource } catch { Log-Src "扫描出错：$($_.Exception.Message)" }
+
+        # 把磁盘情况直接写进日志，方便一眼看出到底有没有读到文件夹
+        $diskCount = 0
+        foreach ($g in $treeSrc.Nodes) {
+            foreach ($c in $g.Nodes) {
+                if ($c.Tag['Kind'] -eq 'DiskRoot') {
+                    $diskCount++
+                    $n = (Get-VisibleSubDirs -Path $c.Tag['Src'] -Skip $c.Tag['SkipNames']).Count
+                    Log-Src ("  " + $c.Text + " → 读到 " + $n + " 个子文件夹")
+                }
+            }
+        }
+        if ($diskCount -eq 0) {
+            Log-Src '  没有发现可迁移的其他磁盘（C 盘作为系统盘不列出）。'
+        }
+        Log-Src '扫描完成。展开「其他磁盘」里的盘，就能一层层挑到具体文件夹。'
+    }
+})
+
+$btnDst.Add_Click({ $pDst.Visible = $true; $pDst.BringToFront(); $pMode.Visible = $false })
+
+$btnChkAll.Add_Click({
+    $allChecked = $true
+    foreach ($g in $treeSrc.Nodes) { if (-not $g.Checked) { $allChecked = $false; break } }
+    $want = -not $allChecked
+    $guard = $script:TreeGuard
+    $script:TreeGuard = $true
+    try {
+        foreach ($g in $treeSrc.Nodes) {
+            foreach ($c in $g.Nodes) { $c.Checked = $want }
+            Set-NodeTreeChecked $g $want
+            $g.Checked = $want
+        }
+    } finally { $script:TreeGuard = $guard }
+    foreach ($g in $treeSrc.Nodes) { Update-NodeState $g }
+})
+
+$btnExpand.Add_Click({
+    # 展开时连每块盘的第一层也一起展开（只有十来个条目，很快），
+    # 这样一眼就能看到盘里的文件夹。更深的层级仍然手动点。
+    $anyCollapsed = $false
+    foreach ($g in $treeSrc.Nodes) { if (-not $g.IsExpanded) { $anyCollapsed = $true; break } }
+    $treeSrc.BeginUpdate()
+    try {
+        if ($anyCollapsed) {
+            foreach ($g in $treeSrc.Nodes) {
+                $g.Expand()
+                foreach ($c in $g.Nodes) {
+                    if ($c.Tag['Kind'] -eq 'DiskRoot') { try { $c.Expand() } catch { } }
+                }
+            }
+        } else {
+            foreach ($g in $treeSrc.Nodes) { $g.Collapse() }
+        }
+    } finally { $treeSrc.EndUpdate() }
+})
+
+$btnSize.Add_Click({ Start-SizeScan; Log-Src '正在重新统计大小…' })
+
+$btnAddD.Add_Click({
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = '选择要一起迁移的文件夹'
+    $dlg.ShowNewFolderButton = $false
+    if ($dlg.ShowDialog() -ne 'OK') { return }
+    $p = $dlg.SelectedPath.TrimEnd('\')
+
+    $gNode = $null
+    foreach ($n in $treeSrc.Nodes) {
+        if ($n.Tag['Kind'] -eq 'Group' -and $n.Tag['Key'] -eq '自定义文件夹') { $gNode = $n; break }
+    }
+    if (-not $gNode) {
+        $gNode = New-Object System.Windows.Forms.TreeNode('自定义文件夹          （已选 0 / 0）')
+        $gNode.Tag = @{ Kind = 'Group'; Key = '自定义文件夹' }
+        $gNode.NodeFont = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
+        [void]$treeSrc.Nodes.Add($gNode)
+    }
+    foreach ($c in $gNode.Nodes) {
+        if ($c.Tag['Kind'] -eq 'Item' -and $c.Tag['Cat']['Src'] -eq $p) {
+            Note "这个文件夹已经在列表里了：`n$p"; return
+        }
+    }
+
+    $script:NextDynId++
+    $alias = Safe-Name $p
+    $cat = @{ Id = "extra.dyn$($script:NextDynId)"; Label = $p; Type = 'Dir'
+              Src = $p; Rel = "extra\$alias"; SysKey = '' }
+    $iNode = New-Object System.Windows.Forms.TreeNode($p)
+    $iNode.Tag = @{ Kind = 'Item'; Cat = $cat; Base = $p }
+    if (Test-HasSubDir $p) { [void]$iNode.Nodes.Add((New-DummyNode)) }
+    [void]$gNode.Nodes.Add($iNode)
+
+    $guard = $script:TreeGuard
+    $script:TreeGuard = $true
+    try { $iNode.Checked = $true } finally { $script:TreeGuard = $guard }
+    Update-NodeState $gNode
+    $gNode.Expand()
+    $script:NodeById[$cat.Id] = $iNode
+    Log-Src "已添加：$p"
+
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript($SizeCode)
+    [void]$ps.AddArgument(@(@{ Id = $cat.Id; Src = $p; Type = 'Dir' }))
+    [void]$ps.AddArgument($script:State.ItemSizes)
+    [void]$ps.AddArgument($script:SizeFlag)
+    $script:SizePs = $ps
+    [void]$ps.BeginInvoke()
+})
+
+$btnStart.Add_Click({ try { Start-SourceServer } catch { Log-Src "出错：$($_.Exception.Message)" } })
+$btnStopS.Add_Click({ try { Stop-SourceServer } catch { } })
+
+$btnConn.Add_Click({
+    try {
+        $ip = $txtIP.Text.Trim()
+        $port = 0
+        if (-not [int]::TryParse($txtPort.Text.Trim(), [ref]$port)) { Note '端口号不对。'; return }
+        $code = $txtCode.Text.Trim()
+        if (-not $code) { Note '请输入旧机窗口上显示的配对码。'; return }
+        $lbDstInfo.Text = '正在连接…'
+        [System.Windows.Forms.Application]::DoEvents()
+
+        $ping = Http-Json "http://$ip`:$port/api/ping"
+        Log-Dst "已连接：$($ping.machine)（用户 $($ping.oldUser)）"
+        $script:OldUserCache = [string]$ping.oldUser
+        $inv = Http-Json "http://$ip`:$port/api/inventory?code=$code"
+
+        $script:InvMap = @{}
+        foreach ($it in $inv.items) { $script:InvMap[[string]$it.rel] = $it }
+        Fill-TargetList $inv
+        $script:ConnIP = $ip; $script:ConnPort = $port; $script:ConnCode = $code
+        $script:SizesReady = $false
+        $lbDstInfo.Text = "已连接 $($ping.machine)`n共 $($inv.items.Count) 项可选"
+        $btnGo.Enabled = $true
+    } catch {
+        $lbDstInfo.Text = '连接失败'
+        Log-Dst "连接失败：$($_.Exception.Message)"
+        Note "连接失败：`n$($_.Exception.Message)`n`n请检查：旧机的服务是否已启动、IP 和端口对不对、两台机是不是同一网段、防火墙有没有放行。"
+    }
+})
+
+$btnGo.Add_Click({
+    try { Start-Transfer }
+    catch {
+        Log-Dst "出错：$($_.Exception.Message)"
+        $btnGo.Enabled = $true; $btnCancel.Enabled = $false
+    }
+})
+$btnCancel.Add_Click({ $script:State.Stop = $true; Log-Dst '已请求取消…' })
+
+$btnRoot.Add_Click({
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = '选择自选文件夹要还原到的根目录'
+    if ($dlg.ShowDialog() -eq 'OK') { $txtRoot.Text = $dlg.SelectedPath; $rb3.Checked = $true }
+})
+
+# ==================================================================
+#  退出清理
+#
+#  要点：后台运行空间里跑着 HTTP 监听线程和下载循环。如果只是关窗口，
+#  这些线程会吊住进程不放，任务管理器里就会残留一堆 powershell.exe，
+#  机器越用越卡。所以退出时必须：
+#    1) 置 Stop 标志，让循环自己退出
+#    2) 关掉 HttpListener（否则 GetContext 会一直阻塞）
+#    3) Stop() 掉每个运行空间，再 Dispose()
+#    4) 延时兜底：若还有没退干净的，强制结束本进程
+# ==================================================================
+function Stop-AllWorkers {
+    try { $script:State.Stop = $true } catch { }
+    try { if ($script:State.Listener) { $script:State.Listener.Close() } } catch { }
+    try { if ($script:State.Listener) { $script:State.Listener.Abort() } } catch { }
+
+    $jobs = @(
+        @($script:ServerPs,   $script:ServerHandle),
+        @($script:PrepPs,     $script:PrepHandle),
+        @($script:DownPs,     $script:DownHandle)
+    )
+    foreach ($pair in $jobs) {
+        $ps = $pair[0]
+        if (-not $ps) { continue }
+        try { $ps.Stop() } catch { }            # 立刻掐断，不等它自己收尾
+        try { if ($pair[1]) { $ps.EndInvoke($pair[1]) | Out-Null } } catch { }
+        try { $ps.Dispose() } catch { }
+    }
+    try { if ($script:SizePs) { $script:SizePs.Stop(); $script:SizePs.Dispose() } } catch { }
+
+    $script:ServerPs = $null; $script:PrepPs = $null
+    $script:DownPs   = $null; $script:SizePs = $null
+}
+
+function Remove-NetRules([int]$port) {
+    if ($port -le 0) { return }
+    try { & netsh advfirewall firewall delete rule name="PCMigrate-$port" 2>$null | Out-Null } catch { }
+    try { & netsh http delete urlacl url="http://+:$port/" 2>$null | Out-Null } catch { }
+}
+
+# 本进程自己的收尾：停线程 → 删规则 → 删暂存目录 → 注销登记
+function Remove-OwnLeftovers {
+    Stop-AllWorkers
+    Remove-NetRules $script:ActivePort
+    Unregister-Instance
+    for ($i = 1; $i -le 5; $i++) {
+        try { Remove-Item -LiteralPath $script:RunDir -Recurse -Force -ErrorAction Stop; break }
+        catch { Start-Sleep -Milliseconds 400 }
+    }
+}
+
+$form.Add_FormClosing({
+    param($sender, $e)
+    try { $timer.Stop() } catch { }
+    Remove-OwnLeftovers
+})
+
+# ==================================================================
+#  运行
+# ==================================================================
+# 启动时先把上回的残留清掉（只清进程已死的，双开的另一个实例不动）
+try {
+    $cleaned = Invoke-Housekeeping
+    if ($cleaned -gt 0) { Write-Host "清理了 $cleaned 处上次的残留" }
+} catch { }
+
+Register-Instance 0     # 先登记，端口确定后再更新
+
+[void]$form.ShowDialog()
+
+Remove-OwnLeftovers
+try { $timer.Dispose() } catch { }
+
+# 给后台线程 300 ms 收尾；还没退干净的，下面强制结束
+Start-Sleep -Milliseconds 300
+
+try { [System.GC]::Collect() } catch { }
+[Environment]::Exit(0)

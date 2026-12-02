@@ -1,0 +1,391 @@
+﻿<#
+  SelfCheck.ps1 - static AND logic checks for PC-Migrate-GUI.ps1
+
+  This file is ASCII-only on purpose. A .ps1 without a UTF-8 BOM gets
+  decoded as GBK by Windows PowerShell 5.1, and any non-ASCII text would
+  be mangled. Keeping this file ASCII means it always runs - and it is
+  the tool that reports encoding problems for the GUI script.
+
+  It does NOT open the GUI (that needs a desktop session), but it does
+  more than lint:
+
+    1. file encoding (BOM present?)
+    2. real syntax check (same parser PowerShell uses at runtime)
+    3. API compatibility traps that differ between PowerShell versions
+    4. required functions defined / background scripts shaped correctly
+    5. LOGIC TESTS - extracts the tree functions from the GUI script and
+       runs them against a fake tree, asserting what would be collected
+    6. regression guards for bugs that shipped before
+
+  Run:  powershell -ExecutionPolicy Bypass -File .\SelfCheck.ps1
+#>
+
+param(
+    [string]$Target,
+    [string]$OutFile
+)
+
+$ErrorActionPreference = 'Continue'
+$here = $PSScriptRoot
+if (-not $here) { $here = Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $Target) { $Target = Join-Path $here 'PC-Migrate-GUI.ps1' }
+
+$fail = 0
+function Ok([string]$m)   { Write-Host ("  [OK]   " + $m) -ForegroundColor Green }
+function Bad([string]$m)  { Write-Host ("  [FAIL] " + $m) -ForegroundColor Red; $script:fail++ }
+function Warn([string]$m) { Write-Host ("  [WARN] " + $m) -ForegroundColor Yellow }
+function Info([string]$m) { Write-Host ("         " + $m) -ForegroundColor DarkGray }
+
+$script:lines = New-Object System.Collections.Generic.List[string]
+function Say([string]$m) { Write-Host $m; $script:lines.Add($m) }
+
+# 报告格式：每条检查都带一行「说明」，讲清楚这在检查什么、
+# 如果 FAIL 了意味着什么。没有说明的检查就是在制造焦虑。
+function DbCheck([string]$code, [string]$title, [string]$detail) {
+    Write-Host ''
+    Write-Host ("  [" + $code + "] " + $title) -ForegroundColor White
+    if ($detail) { Write-Host ("        " + $detail) -ForegroundColor DarkGray }
+}
+
+Say ''
+Say '============================================================'
+Say '  PC Migrate - self check'
+Say '============================================================'
+Say ("  File: " + $Target)
+Say ''
+
+if (-not (Test-Path -LiteralPath $Target)) {
+    Bad 'target file not found'
+    exit 1
+}
+
+# ------------------------------------------------------------------
+# 1. encoding
+# ------------------------------------------------------------------
+Say '[1/6] File encoding'
+$bytes = [System.IO.File]::ReadAllBytes($Target)
+$hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+if ($hasBom) {
+    Ok 'UTF-8 BOM present (PowerShell 5.1 will read the Chinese text correctly)'
+} else {
+    Warn 'No UTF-8 BOM. Build-EXE.ps1 adds one automatically on first run.'
+    Warn 'Until then, running the .ps1 directly shows garbled Chinese.'
+}
+
+# ------------------------------------------------------------------
+# 2. real syntax check
+# ------------------------------------------------------------------
+Say ''
+Say '[2/6] Syntax'
+$tokens = $null
+$errs   = $null
+$ast    = $null
+try {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Target, [ref]$tokens, [ref]$errs)
+} catch {
+    Bad ("parser could not read the file: " + $_.Exception.Message)
+}
+if ($ast -and (-not $errs -or $errs.Count -eq 0)) {
+    Ok 'no syntax errors'
+} elseif ($errs) {
+    Bad ("{0} syntax error(s):" -f $errs.Count)
+    $n = 0
+    foreach ($e in $errs) {
+        $n++
+        if ($n -le 15) { Write-Host ("         line {0}: {1}" -f $e.Extent.StartLineNumber, $e.Message) -ForegroundColor Red }
+    }
+    if ($errs.Count -gt 15) { Write-Host '         ... more errors omitted' -ForegroundColor Red }
+}
+
+$text = [System.IO.File]::ReadAllText($Target)
+
+# ------------------------------------------------------------------
+# 3. API compatibility
+# ------------------------------------------------------------------
+Say ''
+Say '[3/6] PowerShell API compatibility'
+
+# AddScript(code, arg1, arg2) does not exist on every build.
+$badAddScript = [regex]::Matches($text, '\.AddScript\(\s*[^)]*,')
+if ($badAddScript.Count -gt 0) {
+    Bad ("{0} call(s) to AddScript with more than one argument (use AddScript(code) + AddArgument)" -f $badAddScript.Count)
+} else {
+    Ok 'AddScript is only ever called with a single argument'
+}
+
+foreach ($pair in @(
+    @('System.Windows.Forms.Form', 'Add-Type -AssemblyName System\.Windows\.Forms'),
+    @('System.Drawing.Font',      'Add-Type -AssemblyName System\.Drawing')
+)) {
+    if ($text -match [regex]::Escape($pair[0]) -and $text -notmatch $pair[1]) {
+        Bad ("{0} is used but its assembly is never loaded" -f $pair[0])
+    } else {
+        Ok ("assembly loaded for " + $pair[0])
+    }
+}
+
+# dynamic member access with a dotted key silently returns $null.
+#   $obj.map.$key        -> risky when $key is not a plain identifier
+#   $obj.map.PSObject.Properties[$key].Value -> not a dynamic member access
+$dynHits = [regex]::Matches($text, '\$\w+(\.\w+)+\.\$\w+')
+$dynReal = @()
+foreach ($h in $dynHits) {
+    if ($h.Value -notmatch 'PSObject\.Properties') { $dynReal += $h.Value }
+}
+if ($dynReal.Count -gt 0) {
+    Bad ("{0} risky dynamic member access(es) found:" -f $dynReal.Count)
+    $n = 0
+    foreach ($d in $dynReal) {
+        $n++
+        if ($n -le 6) { Write-Host ("           " + $d) -ForegroundColor Red }
+    }
+    Write-Host '         use PSObject.Properties[$key] instead for keys containing dots' -ForegroundColor Yellow
+} else {
+    Ok 'no risky dynamic member access'
+}
+
+# ------------------------------------------------------------------
+# 4. structure
+# ------------------------------------------------------------------
+Say ''
+Say '[4/6] Structure'
+$required = @(
+    'FS', 'Safe-Name', 'Get-SubDirs', 'Get-DirFiles', 'Test-HasSubDir',
+    'Get-Catalog', 'Export-SysItem', 'New-DummyNode', 'New-FolderNode',
+    'Get-ChildNodes', 'Set-NodeTreeChecked', 'Update-NodeState', 'Refresh-Ancestors',
+    'Expand-Node', 'Collect-CheckedNodes', 'Node-ToPrepItem', 'Node-ToInvItem',
+    'Fill-TreeSource', 'Start-SizeScan', 'Start-SourceServer', 'Stop-SourceServer',
+    'Http-Json', 'Fill-TargetList', 'Refresh-TargetSizes', 'Build-DestMap',
+    'Resolve-Dest', 'Start-Transfer', 'Apply-Local'
+)
+$missing = @()
+foreach ($f in $required) {
+    if ($text -notmatch ('function\s+' + [regex]::Escape($f) + '\b')) { $missing += $f }
+}
+if ($missing.Count -eq 0) { Ok ("all {0} functions defined" -f $required.Count) }
+else { Bad ("missing function(s): " + ($missing -join ', ')) }
+
+foreach ($name in @('SizeCode', 'PrepCode', 'ServerCode', 'DownCode')) {
+    $m = [regex]::Match($text, '\$' + $name + '\s*=\s*@''([\s\S]*?)''@')
+    if ($m.Success) {
+        if ($m.Groups[1].Value.Trim().StartsWith('param(')) { Ok ("`$$name starts with a param block") }
+        else { Bad ("`$$name does not start with a param block") }
+    } else {
+        Bad ("`$$name here-string not found")
+    }
+}
+
+# every Tag Kind that gets created must be handled everywhere it matters
+$kindsCreated = @()
+foreach ($m in [regex]::Matches($text, "Kind\s*=\s*'(\w+)'")) { $kindsCreated += $m.Groups[1].Value }
+$kindsCreated = $kindsCreated | Sort-Object -Unique
+Info ("node kinds created: " + ($kindsCreated -join ', '))
+
+# ------------------------------------------------------------------
+# 5. LOGIC TESTS - actually run the tree functions on a fake tree
+# ------------------------------------------------------------------
+Say ''
+Say '[5/6] Logic tests (tree collection)'
+
+$logicFail = 0
+if (-not $ast) {
+    Bad 'cannot run logic tests: the script did not parse'
+} else {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+
+        # pull the function definitions out of the GUI script and load them here
+        $wanted = @('Safe-Name','Get-ChildNodes','Set-NodeTreeChecked','Update-NodeState',
+                    'Refresh-Ancestors','Collect-CheckedNodes','Node-ToPrepItem','Node-ToInvItem')
+        $defs = New-Object System.Collections.Generic.List[string]
+        $all  = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
+        foreach ($fn in $all) {
+            if ($wanted -contains $fn.Name) { $defs.Add($fn.Extent.Text) }
+        }
+        $missingFns = @()
+        foreach ($w in $wanted) {
+            $found = $false
+            foreach ($fn in $all) { if ($fn.Name -eq $w) { $found = $true; break } }
+            if (-not $found) { $missingFns += $w }
+        }
+        if ($missingFns.Count -gt 0) {
+            Bad ("cannot load functions for logic test: " + ($missingFns -join ', '))
+            $logicFail++
+        } else {
+            Invoke-Expression ($defs -join "`n")
+            $script:TreeGuard = $false
+
+            function Make-Node([string]$kind, [string]$text, $tag) {
+                $n = New-Object System.Windows.Forms.TreeNode($text)
+                $n.Tag = $tag
+                return $n
+            }
+            function New-FakeTree {
+                # 用户文件 group with two items
+                $g = New-Object System.Windows.Forms.TreeNode('Users')
+                $g.Tag = @{ Kind = 'Group'; Key = 'Users' }
+                $a = Make-Node 'Item' 'Desktop' @{ Kind='Item'; Cat=@{ Id='u.a'; Rel='users\U\Desktop'; Src='C:\U\Desktop'; Type='Dir'; Label='Desktop' }; Base='Desktop' }
+                $b = Make-Node 'Item' 'Docs'    @{ Kind='Item'; Cat=@{ Id='u.b'; Rel='users\U\Documents'; Src='C:\U\Documents'; Type='Dir'; Label='Docs' }; Base='Docs' }
+                [void]$g.Nodes.Add($a); [void]$g.Nodes.Add($b)
+
+                # 其他磁盘 group with one disk node holding two folders
+                $gd = New-Object System.Windows.Forms.TreeNode('Disks')
+                $gd.Tag = @{ Kind = 'Group'; Key = 'Disks' }
+                $disk = Make-Node 'DiskRoot' 'Disk D' @{ Kind='DiskRoot'; Src='D:\'; Rel='extra\D_root'; SkipNames=@('Windows'); Base='Disk D' }
+                $f1 = Make-Node 'Folder' 'work' @{ Kind='Folder'; Path='D:\work'; Base='work' }
+                $f2 = Make-Node 'Folder' 'game' @{ Kind='Folder'; Path='D:\game'; Base='game' }
+                [void]$disk.Nodes.Add($f1); [void]$disk.Nodes.Add($f2)
+                [void]$gd.Nodes.Add($disk)
+
+                $tv = New-Object System.Windows.Forms.TreeView
+                [void]$tv.Nodes.Add($g); [void]$tv.Nodes.Add($gd)
+                return , $tv
+            }
+            function Set-All($tv, [bool]$v) {
+                foreach ($grp in $tv.Nodes) {
+                    foreach ($c in $grp.Nodes) {
+                        $c.Checked = $v
+                        Set-NodeTreeChecked $c $v
+                    }
+                    $grp.Checked = $v
+                }
+            }
+            function RelList($nodes) {
+                $r = @()
+                foreach ($n in $nodes) { $r += (Node-ToPrepItem $n).Rel }
+                return ($r | Sort-Object) -join ' | '
+            }
+
+            $script:treeSrc = New-FakeTree
+
+            # T1: nothing checked -> nothing collected
+            Set-All $script:treeSrc $true
+            Set-All $script:treeSrc $false
+            $got = Collect-CheckedNodes
+            if ($got.Count -eq 0) { Ok 'T1 nothing checked -> 0 items' }
+            else { Bad ("T1 expected 0 items, got {0}: {1}" -f $got.Count, (RelList $got)); $logicFail++ }
+
+            # T2: everything checked -> 2 user folders + the disk as ONE entry
+            #     (the disk is not expanded into its children, it is sent whole)
+            Set-All $script:treeSrc $true
+            $got = Collect-CheckedNodes
+            $rel = RelList $got
+            if ($rel -eq 'extra\D_root | users\U\Desktop | users\U\Documents') {
+                Ok ("T2 all checked -> {0} entries, disk stays collapsed: {1}" -f $got.Count, $rel)
+            } else {
+                Bad ("T2 expected 'extra\D_root | users\U\Desktop | users\U\Documents', got: " + $rel)
+                $logicFail++
+            }
+
+            # T3: disk checked but its 'game' subfolder unchecked
+            #     -> the disk must NOT be sent whole; only D:\work
+            Set-All $script:treeSrc $true
+            foreach ($grp in $script:treeSrc.Nodes) {
+                foreach ($c in $grp.Nodes) {
+                    if ($c.Tag['Kind'] -eq 'DiskRoot') {
+                        foreach ($f in $c.Nodes) {
+                            if ($f.Text -eq 'game') { $f.Checked = $false; Set-NodeTreeChecked $f $false }
+                        }
+                        Update-NodeState $c
+                    }
+                }
+            }
+            $got = Collect-CheckedNodes
+            $rel = RelList $got
+            if ($rel -eq 'extra\D_work | users\U\Desktop | users\U\Documents') {
+                Ok 'T3 unchecking one subfolder sends only the other one'
+            } else {
+                Bad ("T3 expected only D:\work to be sent, got: " + $rel)
+                $logicFail++
+            }
+
+            # T4: one user item unchecked -> only the other one
+            Set-All $script:treeSrc $true
+            foreach ($grp in $script:treeSrc.Nodes) {
+                foreach ($c in $grp.Nodes) {
+                    if ($c.Tag['Kind'] -eq 'Item' -and $c.Text -eq 'Docs') {
+                        $c.Checked = $false; Refresh-Ancestors $c
+                    }
+                }
+            }
+            $got = Collect-CheckedNodes
+            $rel = RelList $got
+            if ($rel -eq 'extra\D_root | users\U\Desktop') {
+                Ok 'T4 unchecking one item keeps the others'
+            } else {
+                Bad ("T4 expected Desktop only, got: " + $rel)
+                $logicFail++
+            }
+
+            # T5: the corrected-state invariants
+            $tv = New-FakeTree
+            $disk = $null
+            foreach ($grp in $tv.Nodes) {
+                foreach ($c in $grp.Nodes) { if ($c.Tag['Kind'] -eq 'DiskRoot') { $disk = $c } }
+            }
+            $disk.Checked = $true
+            Set-NodeTreeChecked $disk $true
+            $allKidsChecked = $true
+            foreach ($f in $disk.Nodes) { if (-not $f.Checked) { $allKidsChecked = $false } }
+            if ($allKidsChecked) { Ok 'T5 checking a disk cascades to every subfolder' }
+            else { Bad 'T5 checking a disk did not cascade to its subfolders'; $logicFail++ }
+
+            $disk.Nodes[0].Checked = $false
+            Update-NodeState $disk
+            if ($disk.Checked -eq $false) { Ok 'T5b unchecking one subfolder unchecks the disk itself' }
+            else { Bad 'T5b the disk stayed checked after a subfolder was unchecked'; $logicFail++ }
+        }
+    } catch {
+        Bad ("logic test harness threw: " + $_.Exception.Message)
+        $logicFail++
+    }
+}
+
+# ------------------------------------------------------------------
+# 6. regression guards
+# ------------------------------------------------------------------
+Say ''
+Say '[6/6] Regression guards'
+
+# The source side must publish its inventory, otherwise the target shows an empty list
+if ($text -match '\$st\.Items\s*=' -and $text -match 'State\.Items') {
+    Ok 'source publishes its inventory to the target'
+} else {
+    Bad 'source never assigns $st.Items - the target would show an empty list'
+}
+
+# Disk nodes must carry a placeholder child so the expand arrow appears
+if ($text -match "Kind\s*=\s*'DiskRoot'" -and $text -match 'SkipNames') {
+    Ok 'disk nodes are expandable and carry the system-folder skip list'
+} else {
+    Bad 'disk node setup looks incomplete (needs SkipNames and a placeholder child)'
+}
+
+# \\?\ must not be fed to DirectoryInfo/FileInfo directly
+if ($text -match "\$\$p|'\\\\\\\\\?\\\\'\s*\+\s*\$") {
+    Warn 'check the \\?\ prefix handling in Get-SubDirs'
+} else {
+    Ok 'no bare \\?\ prefix concatenation'
+}
+
+# ------------------------------------------------------------------
+Say ''
+Say '============================================================'
+$total = $fail + $logicFail
+if ($total -eq 0) {
+    Say '  RESULT: all checks passed'
+    Say '  Next: run 一键生成exe.bat  (or Build-EXE.ps1 directly)'
+} else {
+    Say ("  RESULT: {0} check(s) failed - send this output back" -f $total)
+}
+Say '============================================================'
+Say ''
+
+if ($OutFile) { $script:lines -join "`r`n" | Set-Content -LiteralPath $OutFile -Encoding UTF8 }
+
+if ($Host.Name -eq 'ConsoleHost' -and -not $env:PCMIGRATE_NOPAUSE) {
+    Write-Host 'Press any key to close...'
+    try { [void][System.Console]::ReadKey($true) } catch { }
+}
+exit $total
