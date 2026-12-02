@@ -150,7 +150,7 @@ if ($dynReal.Count -gt 0) {
 Say ''
 Say '[4/6] Structure'
 $required = @(
-    'FS', 'Safe-Name', 'Get-SubDirs', 'Get-DirFiles', 'Test-HasSubDir',
+    'FS', 'Get-Concurrency', 'Safe-Name', 'Get-SubDirs', 'Get-DirFiles', 'Test-HasSubDir',
     'Get-Catalog', 'Export-SysItem', 'New-DummyNode', 'New-FolderNode',
     'Get-ChildNodes', 'Set-NodeTreeChecked', 'Update-NodeState', 'Refresh-Ancestors',
     'Expand-Node', 'Collect-CheckedNodes', 'Node-ToPrepItem', 'Node-ToInvItem',
@@ -367,6 +367,75 @@ if ($text -match "\$\$p|'\\\\\\\\\?\\\\'\s*\+\s*\$") {
     Warn 'check the \\?\ prefix handling in Get-SubDirs'
 } else {
     Ok 'no bare \\?\ prefix concatenation'
+}
+
+# --- concurrency guards -------------------------------------------------
+# The downloader and the server were made concurrent; a regression back to
+# the old serial shapes would silently make 1M-file transfers crawl again.
+
+# DownCode must take a shared queue, not a pre-built job list
+$dm = [regex]::Match($text, '\$DownCode\s*=\s*@''([\s\S]*?)''@')
+if ($dm.Success) {
+    $dc = $dm.Groups[1].Value
+    if ($dc -match '\$Queue\.TryTake\(') {
+        Ok 'DownCode pulls work from the shared blocking queue'
+    } else {
+        Bad 'DownCode does not use the shared queue - downloads would be serial again'
+    }
+    if ($dc -match 'foreach\s*\(\s*\$j\s+in\s+\$Jobs') {
+        Bad 'DownCode still loops over a fixed $Jobs list (serial download)'
+    } else {
+        Ok 'DownCode has no serial foreach over $Jobs'
+    }
+    if ($dc -match '\$State\.Counters\[') {
+        Ok 'DownCode writes per-worker counters (no lost progress)'
+    } else {
+        Bad 'DownCode does not use per-worker counters - concurrent progress would be lost'
+    }
+    if ($dc -match 'KeepAlive\s*=\s*\$true') {
+        Ok 'download requests reuse the TCP connection'
+    } else {
+        Bad 'download requests do not reuse connections - 1M files would pay a fresh handshake each time'
+    }
+} else {
+    Bad 'could not find $DownCode to check concurrency guards'
+}
+
+# ServerCode must be driven by a shared listener passed in, not build its own
+$sm = [regex]::Match($text, '\$ServerCode\s*=\s*@''([\s\S]*?)''@')
+if ($sm.Success) {
+    $sc = $sm.Groups[1].Value
+    if ($sc -match '\$Listener\.GetContext\(\)') {
+        Ok 'ServerCode reads contexts from the shared listener'
+    } else {
+        Bad 'ServerCode does not use the passed-in listener'
+    }
+    if ($sc -match 'New-Object\s+System\.Net\.HttpListener') {
+        Bad 'ServerCode still builds its own listener - workers would fight over the port'
+    } else {
+        Ok 'ServerCode does not build its own listener'
+    }
+    if ($sc -match 'SendChunked\s*=\s*\$true') {
+        Ok 'the file listing is streamed (constant memory on 1M-file migrations)'
+    } else {
+        Bad 'the file listing is not streamed - a 1M-file listing would need hundreds of MB'
+    }
+} else {
+    Bad 'could not find $ServerCode to check concurrency guards'
+}
+
+# the process must raise the connection limit, or .NET caps it at 2
+if ($text -match 'DefaultConnectionLimit') {
+    Ok 'DefaultConnectionLimit is set (otherwise only 2 connections are allowed)'
+} else {
+    Bad 'DefaultConnectionLimit is never set - concurrency would be capped at 2 sockets'
+}
+
+# workers are tracked in lists that the cleanup path walks
+if ($text -match '\$script:SrvWorkers' -and $text -match '\$script:DownWorkers') {
+    Ok 'server and download workers are tracked for cleanup'
+} else {
+    Bad 'worker lists missing - exit cleanup would leave orphan powershell.exe'
 }
 
 # ------------------------------------------------------------------

@@ -368,6 +368,18 @@ function FS([double]$b) {
     if ($b -ge 1KB) { return ('{0:N0} KB' -f ($b / 1KB)) }
     return ('{0:N0} B' -f $b)
 }
+# 把下拉框里的「自动」或具体数字解析成并发数。
+# 自动 = CPU 核数 × 2，夹在 4..16 之间（再高只会互相抢磁盘和 CPU）。
+function Get-Concurrency($combo) {
+    $v = ''
+    if ($combo) { $v = [string]$combo.SelectedItem }
+    if ($v -eq '自动' -or -not $v) {
+        return [Math]::Max(4, [Math]::Min(16, ([Environment]::ProcessorCount * 2)))
+    }
+    $n = 0
+    if ([int]::TryParse($v, [ref]$n) -and $n -ge 1 -and $n -le 64) { return $n }
+    return 4
+}
 function Get-LocalIPs {
     @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
       Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
@@ -788,10 +800,16 @@ $State.PrepDone   = $true
 '@
 
 # ==================================================================
-#  后台脚本 C：旧机 HTTP 服务
+#  后台脚本 C：旧机 HTTP 服务（单个工作线程）
+#
+#  监听器由主脚本建好传进来，这里只跑 GetContext 循环。
+#  主脚本按并发数起 N 个 runspace 跑同一份代码，共享一个监听器
+#  （HttpListener.GetContext 支持多线程并发调用），这样就能同时
+#  处理多个下载请求。以前监听和处理挤在一个线程里，大文件量下
+#  请求只能一个一个排队。
 # ==================================================================
 $ServerCode = @'
-param($State, $Port)
+param($State, $Listener, $WorkerId)
 function Send-Json($ctx, $obj) {
     $b = [System.Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Depth 8 -Compress))
     $ctx.Response.StatusCode      = 200
@@ -809,21 +827,19 @@ function Send-Err($ctx, [int]$code, [string]$msg) {
     } catch { }
 }
 
-$listener = New-Object System.Net.HttpListener
-$listener.Prefixes.Add("http://+:$Port/")
-try { $listener.Start() } catch {
-    $State.Fatal = $_.Exception.Message
-    $State.Listening = $false
-    return
-}
-$State.Listener  = $listener
 $State.Listening = $true
-$State.Served    = 0
+$svcKey = 's' + [string]$WorkerId
+# 1MB 缓冲区只分配一次，循环里反复用。以前每个请求都 New 一个 1MB 数组，
+# 六百万个文件就是六百万次 1MB 分配，光 GC 就能把机器拖垮。
+$buf = New-Object byte[] (1MB)
 
 while (-not $State.Stop) {
     $ctx = $null
-    try { $ctx = $listener.GetContext() } catch { break }
+    try { $ctx = $Listener.GetContext() } catch { break }
     if ($null -eq $ctx) { continue }
+    # 连接复用（KeepAlive）下，一个客户端连接会被同一条 TCP 反复使用；
+    # 单个请求出问题不能让整个线程退出，否则并发数会越跑越少。
+    # 下面的 catch 只吞掉当前请求的异常，循环继续。
     try {
         $req  = $ctx.Request
         $path = $req.Url.AbsolutePath.TrimEnd('/').ToLower()
@@ -844,19 +860,38 @@ while (-not $State.Stop) {
         }
         elseif ($path -eq '/api/status') {
             Send-Json $ctx @{ ok = $true; ready = [bool]$State.PrepDone;
-                              files = [int]$State.FileCount; bytes = [long]$State.TotalBytes }
+                              files = [long]$State.FileCount; bytes = [long]$State.TotalBytes }
         }
         elseif ($path -eq '/api/files') {
+            # 流式发送。以前用 StringBuilder 把整份清单拼成一个大字符串
+            # 再 GetBytes，一百多万个文件时这一个请求就要几百 MB 内存
+            # （拼接 ~220MB + 字节数组 ~110MB）。改成 SendChunked 分批写，
+            # 内存占用恒定。注意：设了 SendChunked 就不能再设 ContentLength64，
+            # 两者互斥，会抛异常。
             if (-not $State.PrepDone) { Send-Err $ctx 503 '旧机仍在整理文件清单' }
             else {
-                $sb = New-Object System.Text.StringBuilder
-                [void]$sb.Append("$($State.FileCount)`n")
-                foreach ($l in $State.FileLines) { [void]$sb.Append($l).Append("`n") }
-                $b = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
                 $ctx.Response.StatusCode      = 200
                 $ctx.Response.ContentType     = 'text/plain; charset=utf-8'
-                $ctx.Response.ContentLength64 = $b.Length
-                $ctx.Response.OutputStream.Write($b, 0, $b.Length)
+                $ctx.Response.SendChunked     = $true
+                $out = $ctx.Response.OutputStream
+                $enc = [System.Text.Encoding]::UTF8
+                $sb  = New-Object System.Text.StringBuilder
+                [void]$sb.Append("$($State.FileCount)`n")
+                $n = 0
+                foreach ($l in $State.FileLines) {
+                    [void]$sb.Append($l).Append("`n")
+                    $n++
+                    if ($n -ge 4096) {
+                        $b = $enc.GetBytes($sb.ToString())
+                        $out.Write($b, 0, $b.Length)
+                        [void]$sb.Clear()
+                        $n = 0
+                    }
+                }
+                if ($sb.Length -gt 0) {
+                    $b = $enc.GetBytes($sb.ToString())
+                    $out.Write($b, 0, $b.Length)
+                }
             }
         }
         elseif ($path -eq '/api/file') {
@@ -893,7 +928,6 @@ while (-not $State.Stop) {
                     $ctx.Response.ContentLength64 = $cnt
                     if ($partial) { $ctx.Response.AddHeader('Content-Range', "bytes $start-$end/$len") }
                     $fs.Position = $start
-                    $buf  = New-Object byte[] (1MB)
                     $left = $cnt
                     $out  = $ctx.Response.OutputStream
                     while ($left -gt 0 -and -not $State.Stop) {
@@ -903,7 +937,8 @@ while (-not $State.Stop) {
                         $out.Write($buf, 0, $read)
                         $left -= $read
                     }
-                    $State.Served = [int]$State.Served + 1
+                    # 只累加自己的键，避免多个线程同时读写同一个数
+                    $State.Counters[$svcKey] = [int]$State.Counters[$svcKey] + 1
                 } finally { if ($fs) { $fs.Dispose() } }
             }
         }
@@ -915,24 +950,44 @@ while (-not $State.Stop) {
         try { $ctx.Response.Close() } catch { }
     }
 }
-try { $listener.Stop() } catch { }
 $State.Listening = $false
 '@
 
 # ==================================================================
-#  后台脚本 D：新机下载
+#  后台脚本 D：新机下载（单个工作线程）
+#
+#  任务放在一个线程安全的共享队列里，主脚本起 N 个 runspace 跑同一份
+#  代码一起取任务。以前是一个 foreach 从头传到尾，一百多万个文件时
+#  每个文件的往返和建连开销完全无法掩盖，慢到没法用。
+#
+#  每个工作线程只写自己的计数器键（b/d/f + workerId），主脚本求和显示，
+#  这样不用加锁也不会丢数。
 # ==================================================================
 $DownCode = @'
-param($State, $Jobs, $Port, $IP, $Code)
-$done  = [long]0
-$bytes = [long]0
-$i = 0
-foreach ($j in $Jobs) {
-    if ($State.Stop) { break }
-    $i++
-    $State.Index   = $i
-    $State.Current = $j['Rel']
-    $dest = $j['Dest']
+param($State, $Queue, $Port, $IP, $Code, $WorkerId)
+$id   = [string]$WorkerId
+$bKey = 'b' + $id
+$dKey = 'd' + $id
+$fKey = 'f' + $id
+$bytes  = [long]0
+$done   = [long]0
+$failed = [long]0
+# 1MB 缓冲区只分配一次，循环里反复用
+$buf = New-Object byte[] (1MB)
+while (-not $State.Stop) {
+    $j = $null
+    # 有界阻塞队列：空的时候这里会等，不会空转烧 CPU。
+    # 取不到要分两种：队列还有活（超时）就继续等；主线程已经
+    # CompleteAdding 且取空（IsCompleted）就说明干完了，线程退出。
+    $took = $false
+    try { $took = $Queue.TryTake([ref]$j, 1000) } catch { break }
+    if (-not $took) {
+        if ($Queue.IsCompleted) { break } else { continue }
+    }
+    if ($null -eq $j) { break }
+
+    $rel  = [string]$j['Rel']
+    $dest = [string]$j['Dest']
     $size = [long]$j['Size']
     $idx  = [int]$j['Idx']
     $dir  = Split-Path -Parent $dest
@@ -951,35 +1006,37 @@ foreach ($j in $Jobs) {
             $url = "http://$IP`:$Port/api/file?code=$Code&i=$idx"
             $rq = [System.Net.HttpWebRequest]::Create($url)
             $rq.Timeout = 30000
-            $rq.ReadWriteTimeout = 1800000
-            $rq.KeepAlive = $false
+            # 单个大文件的读超时给足：一个 50GB 的文件在 10MB/s 的老网络上
+            # 要 5000 秒，30 分钟（默认值）会让它中途失败。放到 24 小时，
+            # 实际上等于不超时，真要停就按「取消」（Stop 会中断循环）。
+            $rq.ReadWriteTimeout = 86400000
+            # 复用连接：一百多万个文件如果每个都重新建 TCP，光是握手就能耗掉几小时
+            $rq.KeepAlive = $true
             if ($have -gt 0 -and $have -lt $size) { $rq.AddRange($have) }
             $rs  = $rq.GetResponse()
             $in  = $rs.GetResponseStream()
             $mode = if ($have -gt 0 -and $have -lt $size) { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }
             $outs = [System.IO.FileStream]::new([string]$dest, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-            $buf = New-Object byte[] (1MB)
             while ($true) {
                 if ($State.Stop) { break }
                 $r = $in.Read($buf, 0, $buf.Length)
                 if ($r -le 0) { break }
                 $outs.Write($buf, 0, $r)
                 $bytes += $r
-                $State.Bytes = $bytes
+                $State.Counters[$bKey] = $bytes
             }
             $outs.Dispose(); $in.Dispose(); $rs.Dispose()
             $now = ([System.IO.FileInfo]::new([string]$dest)).Length
             if ($now -eq $size) { $ok = $true }
-            else { $State.Errors.Add("$($j['Rel']) 大小不符（$now / $size）") }
+            else { $State.Errors.Add("$rel 大小不符（$now / $size）") }
         } catch {
-            $State.Errors.Add("$($j['Rel']) 第 $tryN 次失败：$($_.Exception.Message)")
+            $State.Errors.Add("$rel 第 $tryN 次失败：$($_.Exception.Message)")
             Start-Sleep -Seconds 2
         }
     }
-    if ($ok) { $done++ } else { $State.Failed++ }
-    $State.Done = $done
+    if ($ok) { $done++; $State.Counters[$dKey] = $done }
+    else { $failed++; $State.Counters[$fKey] = $failed }
 }
-$State.Finished = $true
 '@
 
 # ==================================================================
@@ -1010,15 +1067,21 @@ $script:State = [hashtable]::Synchronized(@{
     Current    = ''
     Index      = 0
     Errors     = $null
+    # 并发进度：每个工作线程只写自己的键（b/d/f/s + 线程号），
+    # 主脚本求和显示。这样不需要加锁也不会互相覆盖。
+    Counters   = [hashtable]::Synchronized(@{})
 })
 $script:SizeFlag = [hashtable]::Synchronized(@{ Done = $false })
 $script:Cats     = $null
 $script:SizePs   = $null
 $script:PrepPs   = $null; $script:PrepHandle   = $null
-$script:ServerPs = $null; $script:ServerHandle = $null
-$script:DownPs   = $null; $script:DownHandle   = $null
+$script:SrvWorkers  = @()   # 旧机：N 个服务 runspace
+$script:DownWorkers = @()   # 新机：N 个下载 runspace
+$script:DownQueue   = $null
+$script:Concurrency = 1
 $script:DownJobs = $null
 $script:DownTotal = [long]0
+$script:DownCount = 0
 $script:OldUserCache = $script:User
 $script:SizesFilled = $false
 $script:TreeGuard = $false
@@ -1109,7 +1172,7 @@ foreach ($b in @($btnStart, $btnStopS, $btnSize, $btnChkAll, $btnAddD, $btnExpan
 
 $treeSrc = New-Object System.Windows.Forms.TreeView
 $treeSrc.Location = New-Object System.Drawing.Point(16, 100)
-$treeSrc.Size = New-Object System.Drawing.Size(908, 348)
+$treeSrc.Size = New-Object System.Drawing.Size(908, 318)
 $treeSrc.CheckBoxes = $true
 $treeSrc.ShowLines = $true
 $treeSrc.ShowPlusMinus = $true
@@ -1118,6 +1181,21 @@ $treeSrc.HideSelection = $false
 $treeSrc.BackColor = [System.Drawing.Color]::White
 $treeSrc.ItemHeight = 22
 $pSrc.Controls.Add($treeSrc)
+
+# 并发数：同时开几个下载/服务线程。文件多但都很小时，并发数越大越能
+# 掩盖每个文件的往返开销；单个大文件为主时，调大帮助不大。
+$pSrc.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
+    Text = '并发数'; Location = New-Object System.Drawing.Point(16, 426); Size = New-Object System.Drawing.Size(56, 22) }))
+$cmbSrvConc = New-Object System.Windows.Forms.ComboBox
+$cmbSrvConc.DropDownStyle = 'DropDownList'
+$cmbSrvConc.Location = New-Object System.Drawing.Point(76, 423); $cmbSrvConc.Size = New-Object System.Drawing.Size(110, 24)
+[void]$cmbSrvConc.Items.AddRange(@('自动', '4', '8', '16', '32'))
+$cmbSrvConc.SelectedIndex = 0
+$pSrc.Controls.Add($cmbSrvConc)
+$pSrc.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
+    Text = '（文件很多很小时调大，单个大文件为主时帮助不大）'
+    Location = New-Object System.Drawing.Point(194, 426); Size = New-Object System.Drawing.Size(430, 22)
+    ForeColor = $cDim }))
 
 $lbSrcStatus = New-Object System.Windows.Forms.Label
 $lbSrcStatus.Location = New-Object System.Drawing.Point(16, 454)
@@ -1170,9 +1248,23 @@ $lbDstInfo.ForeColor = $cDim
 $lbDstInfo.Text = '（配对码显示在旧机窗口顶部）'
 $pDst.Controls.Add($lbDstInfo)
 
+# 并发数（和旧机面板同一个含义）
+$pDst.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
+    Text = '并发数'; Location = New-Object System.Drawing.Point(558, 60); Size = New-Object System.Drawing.Size(56, 22) }))
+$cmbDstConc = New-Object System.Windows.Forms.ComboBox
+$cmbDstConc.DropDownStyle = 'DropDownList'
+$cmbDstConc.Location = New-Object System.Drawing.Point(616, 57); $cmbDstConc.Size = New-Object System.Drawing.Size(110, 24)
+[void]$cmbDstConc.Items.AddRange(@('自动', '4', '8', '16', '32'))
+$cmbDstConc.SelectedIndex = 0
+$pDst.Controls.Add($cmbDstConc)
+$pDst.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
+    Text = '（同时下载几个文件）'
+    Location = New-Object System.Drawing.Point(734, 60); Size = New-Object System.Drawing.Size(190, 22)
+    ForeColor = $cDim }))
+
 $lvDst = New-Object System.Windows.Forms.ListView
-$lvDst.Location = New-Object System.Drawing.Point(16, 58)
-$lvDst.Size = New-Object System.Drawing.Size(908, 316)
+$lvDst.Location = New-Object System.Drawing.Point(16, 86)
+$lvDst.Size = New-Object System.Drawing.Size(908, 288)
 $lvDst.View = 'Details'; $lvDst.CheckBoxes = $true; $lvDst.FullRowSelect = $true
 $lvDst.HeaderStyle = 'Nonclickable'; $lvDst.ShowGroups = $true
 [void]$lvDst.Columns.Add('内容', 720)
@@ -1609,17 +1701,46 @@ function Start-SourceServer {
         & netsh advfirewall firewall add rule name="PCMigrate-$port" dir=in action=allow protocol=TCP localport=$port 2>$null | Out-Null
     } catch { }
 
-    $ps2 = [powershell]::Create()
-    [void]$ps2.AddScript($ServerCode)
-    [void]$ps2.AddArgument($st)
-    [void]$ps2.AddArgument($port)
-    $script:ServerPs = $ps2
-    $script:ServerHandle = $ps2.BeginInvoke()
-    Start-Sleep -Milliseconds 800
+    # 监听器在主脚本里建，这样端口被占用之类的错误能同步报出来，
+    # 不用再靠 $State.Fatal 异步回传。工作线程只跑 GetContext 循环。
+    $listener = New-Object System.Net.HttpListener
+    $listener.Prefixes.Add("http://+:$port/")
+    try {
+        $listener.Start()
+    } catch {
+        Log-Src "服务启动失败：$($_.Exception.Message)"
+        Note "服务启动失败：`n$($_.Exception.Message)`n`n端口 $port 可能已被别的程序占用。"
+        $btnStart.Enabled = $true
+        return
+    }
+    $st.Listener  = $listener
+    $st.Listening = $true
 
-    if ($st.Fatal) {
-        Log-Src "服务启动失败：$($st.Fatal)"
-        Note "服务启动失败：`n$($st.Fatal)`n`n端口 $port 可能已被别的程序占用。"
+    $conc = Get-Concurrency $cmbSrvConc
+    $script:Concurrency = $conc
+
+    # 这个脚本里没有 C# 编译器可用，让 HttpListener 至少能同时接住这些连接
+    try { [System.Threading.ThreadPool]::SetMinThreads(64, 64) } catch { }
+    # 服务端每个请求耗时短，连接上限给足，客户端才敢复用连接
+    try { [System.Net.ServicePointManager]::DefaultConnectionLimit = [Math]::Max(16, $conc * 2) } catch { }
+
+    $script:SrvWorkers = @()
+    for ($w = 1; $w -le $conc; $w++) {
+        $wps = [powershell]::Create()
+        [void]$wps.AddScript($ServerCode)
+        [void]$wps.AddArgument($st)
+        [void]$wps.AddArgument($listener)
+        [void]$wps.AddArgument($w)
+        try { $h = $wps.BeginInvoke() } catch { continue }
+        $script:SrvWorkers += @{ Ps = $wps; Handle = $h }
+    }
+    Start-Sleep -Milliseconds 300
+
+    if ($script:SrvWorkers.Count -eq 0) {
+        Log-Src '服务未能启动：没有工作线程跑起来。'
+        try { $listener.Stop() } catch { }
+        $st.Listening = $false; $st.Listener = $null
+        $btnStart.Enabled = $true
         return
     }
     if (-not $st.Listening) { Log-Src '服务未能监听。'; return }
@@ -1629,7 +1750,7 @@ function Start-SourceServer {
     $lbSrcInfo.Text = "本机 IP：$ipTxt      端口：$port      配对码：$($st.Code)"
     $lbSrcInfo.ForeColor = $cAcc
     $lbSrcInfo.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 12, [System.Drawing.FontStyle]::Bold)
-    Log-Src "服务已启动，端口 $port，配对码 $($st.Code)"
+    Log-Src "服务已启动，端口 $port，配对码 $($st.Code)，并发 $conc"
     Log-Src "在新机上输入 IP（$ipTxt）和配对码，然后点连接"
     $btnStopS.Enabled = $true
 }
@@ -1638,14 +1759,19 @@ function Stop-SourceServer {
     $st = $script:State
     $st.Stop = $true
     if ($st.Listener) { try { $st.Listener.Close() } catch { } }
-    Start-Sleep -Milliseconds 500
-    foreach ($pair in @(@($script:ServerPs, $script:ServerHandle), @($script:PrepPs, $script:PrepHandle))) {
-        if ($pair[0]) {
-            try { $pair[0].EndInvoke($pair[1]) | Out-Null } catch { }
-            try { $pair[0].Dispose() } catch { }
-        }
+    Start-Sleep -Milliseconds 400
+    foreach ($wk in @($script:SrvWorkers)) {
+        if (-not $wk) { continue }
+        try { if ($wk.Handle) { $wk.Ps.EndInvoke($wk.Handle) | Out-Null } } catch { }
+        try { $wk.Ps.Dispose() } catch { }
     }
-    $script:ServerPs = $null; $script:PrepPs = $null
+    $script:SrvWorkers = @()
+    if ($script:PrepPs) {
+        try { $script:PrepPs.EndInvoke($script:PrepHandle) | Out-Null } catch { }
+        try { $script:PrepPs.Dispose() } catch { }
+        $script:PrepPs = $null; $script:PrepHandle = $null
+    }
+    $st.Listener = $null; $st.Listening = $false
     $btnStart.Enabled = $true; $btnStopS.Enabled = $false
     $lbSrcInfo.Text = '已停止。'
     $lbSrcInfo.ForeColor = [System.Drawing.Color]::Black
@@ -1784,13 +1910,53 @@ function Start-Transfer {
     }
     Log-Dst '清单就绪，正在取文件列表…'
 
+    # 任务队列：有界阻塞队列，最多排 2 万条。
+    # 用一个「无界」的普通队列，六百万个任务对象会一直堆在内存里；
+    # 有界的队列一旦排满，主线程就会在 Add 上等一等，等于自动做了背压，
+    # 内存占用恒定。工作线程在队列为空时阻塞等待，不空转。
+    $queue = New-Object 'System.Collections.Concurrent.BlockingCollection[object]' -ArgumentList 20000
+
+    $conc = Get-Concurrency $cmbDstConc
+    $script:Concurrency = $conc
+
+    # 连接池上限 + 线程池起步线程数，否则并发再多也只有 2 条 TCP、
+    # 线程还要按 500ms 一个慢慢爬，对海量小文件尤其致命。
+    try { [System.Threading.ThreadPool]::SetMinThreads(64, 64) } catch { }
+    try { [System.Net.ServicePointManager]::DefaultConnectionLimit = [Math]::Max(16, $conc * 2) } catch { }
+
+    $st.Done = 0; $st.Bytes = 0; $st.Failed = 0; $st.Finished = $false; $st.Index = 0
+    $st.Counters = [hashtable]::Synchronized(@{})
+    $st.Errors = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+
+    Remove-Item -LiteralPath $script:TempSys -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $script:TempSys | Out-Null
+
+    # 先把工作线程起起来，它们会阻塞等待任务；这样一边读清单一边就在传了，
+    # 不用等六百万条清单全部读完才开始。
+    $script:DownQueue = $queue
+    $script:DownWorkers = @()
+    for ($w = 1; $w -le $conc; $w++) {
+        $wps = [powershell]::Create()
+        [void]$wps.AddScript($DownCode)
+        [void]$wps.AddArgument($st)
+        [void]$wps.AddArgument($queue)
+        [void]$wps.AddArgument($port)
+        [void]$wps.AddArgument($ip)
+        [void]$wps.AddArgument($code)
+        [void]$wps.AddArgument($w)
+        try { $h = $wps.BeginInvoke() } catch { continue }
+        $script:DownWorkers += @{ Ps = $wps; Handle = $h }
+    }
+    Log-Dst ("开始迁移，并发 {0}" -f $conc)
+
     $rq = [System.Net.HttpWebRequest]::Create("http://$ip`:$port/api/files?code=$code")
-    $rq.Timeout = 180000; $rq.ReadWriteTimeout = 600000; $rq.KeepAlive = $false
+    $rq.Timeout = 180000; $rq.ReadWriteTimeout = 0; $rq.KeepAlive = $true
     $rs = $rq.GetResponse()
     $sr = New-Object System.IO.StreamReader($rs.GetResponseStream(), [System.Text.Encoding]::UTF8)
 
-    $jobs = New-Object 'System.Collections.Generic.List[object]'
     $total = [long]0
+    $count = 0
+    $script:DownCount = 0
     $null = $sr.ReadLine()          # 第一行是条数
     while ($null -ne ($line = $sr.ReadLine())) {
         if (-not $line) { continue }
@@ -1803,34 +1969,35 @@ function Start-Transfer {
         $rel  = $parts[2]
         $dest = Resolve-Dest $rel $destMap $script:OldUserCache
         if (-not $dest) { continue }
-        $jobs.Add(@{ Rel = $rel; Idx = $idx; Size = $size; Dest = $dest })
-        $total += $size
+        $job = @{ Rel = $rel; Idx = $idx; Size = $size; Dest = $dest }
+        # 队列满了就在这等到有空位（背压）。用带超时的 TryAdd 而不是
+        # Add，是为了在用户点「取消」时能及时醒过来——否则工作线程先退出了，
+        # 主线程会永远卡在这个 Add 上。
+        $added = $false
+        while (-not $added -and -not $st.Stop) {
+            try { $added = $queue.TryAdd($job, 500) } catch { break }
+        }
+        if (-not $added) { break }
+        $total += $size; $count++
+        $script:DownTotal = $total
+        $script:DownCount = $count
+        if ($st.Stop) { break }
+        if (($count % 20000) -eq 0) {
+            $lbDstInfo.Text = "正在整理待传清单… 已排入 $count 个文件"
+            [System.Windows.Forms.Application]::DoEvents()
+        }
     }
     $sr.Dispose(); $rs.Dispose()
 
-    if ($jobs.Count -eq 0) {
+    if ($count -eq 0) {
+        try { $queue.CompleteAdding() } catch { }
         Log-Dst '没有匹配到文件。'
         $btnGo.Enabled = $true; $btnCancel.Enabled = $false; return
     }
-    Log-Dst ("待传输 {0} 个文件，共 {1}" -f $jobs.Count, (FS $total))
+    Log-Dst ("待传输 {0} 个文件，共 {1}" -f $count, (FS $total))
 
-    $script:DownJobs  = $jobs
-    $script:DownTotal = $total
-    $st.Done = 0; $st.Bytes = 0; $st.Failed = 0; $st.Finished = $false; $st.Index = 0
-    $st.Errors = New-Object 'System.Collections.Generic.List[string]'
-
-    Remove-Item -LiteralPath $script:TempSys -Recurse -Force -ErrorAction SilentlyContinue
-    New-Item -ItemType Directory -Force -Path $script:TempSys | Out-Null
-
-    $ps = [powershell]::Create()
-    [void]$ps.AddScript($DownCode)
-    [void]$ps.AddArgument($st)
-    [void]$ps.AddArgument($jobs)
-    [void]$ps.AddArgument($port)
-    [void]$ps.AddArgument($ip)
-    [void]$ps.AddArgument($code)
-    $script:DownPs = $ps
-    $script:DownHandle = $ps.BeginInvoke()
+    # 清单发完，告诉工作线程不会再有了；队列里剩余的他们会接着做完
+    try { $queue.CompleteAdding() } catch { }
 }
 
 # ==================================================================
@@ -2008,13 +2175,18 @@ $timer.Add_Tick({
         }
     }
 
-    # 旧机：准备进度 / 服务状态
+    # 旧机：准备进度 / 服务状态（已发送数取各服务线程计数之和）
     if ($pSrc.Visible -and $st.Listening) {
+        $srvServed = [int]0
+        foreach ($k in @($st.Counters.Keys)) {
+            if ($k -and $k.StartsWith('s')) { $srvServed += [int]$st.Counters[$k] }
+        }
+        $st.Served = $srvServed
         if (-not $st.PrepDone) {
             $lbSrcStatus.Text = '正在统计要传输的文件…'
         } else {
             $lbSrcStatus.Text = ("已就绪：{0} 个文件，共 {1}；已发送 {2} 个文件" -f
-                $st.FileCount, (FS $st.TotalBytes), $st.Served)
+                $st.FileCount, (FS $st.TotalBytes), $srvServed)
         }
         if ($script:PrepHandle -and $script:PrepPs -and $script:PrepHandle.IsCompleted) {
             try { $script:PrepPs.EndInvoke($script:PrepHandle) } catch { }
@@ -2029,19 +2201,39 @@ $timer.Add_Tick({
         Refresh-TargetSizes $script:ConnIP $script:ConnPort $script:ConnCode
     }
 
-    # 新机：传输进度
-    if ($pDst.Visible -and $script:DownPs) {
+    # 新机：传输进度（把各工作线程的计数器求和，单写者无需加锁）
+    if ($pDst.Visible -and $script:DownWorkers.Count) {
+        $sumB = [long]0; $sumD = [long]0; $sumF = [long]0
+        foreach ($k in @($st.Counters.Keys)) {
+            if (-not $k) { continue }
+            $v = [long]$st.Counters[$k]
+            switch ($k.Substring(0, 1)) {
+                'b' { $sumB += $v }
+                'd' { $sumD += $v }
+                'f' { $sumF += $v }
+            }
+        }
+        $st.Bytes = $sumB; $st.Done = $sumD; $st.Failed = $sumF
         $tot = $script:DownTotal
-        $pct = if ($tot -gt 0) { [int](1000.0 * ($st.Bytes / $tot)) } else { 0 }
+        $pct = if ($tot -gt 0) { [int](1000.0 * ($sumB / $tot)) } else { 0 }
         if ($pct -gt 1000) { $pct = 1000 }
         if ($pct -lt 0) { $pct = 0 }
         $prg.Value = $pct
-        $lbDstInfo.Text = ("{0} / {1} 个文件`n已传 {2} / {3}" -f $st.Done, $script:DownJobs.Count, (FS $st.Bytes), (FS $tot))
-        if ($script:DownHandle -and $script:DownHandle.IsCompleted) {
-            try { $script:DownPs.EndInvoke($script:DownHandle) } catch { }
-            $script:DownPs.Dispose(); $script:DownPs = $null; $script:DownHandle = $null
+        $lbDstInfo.Text = ("{0} / {1} 个文件`n已传 {2} / {3}" -f $sumD, $script:DownCount, (FS $sumB), (FS $tot))
+
+        # 所有工作线程都结束才算传完
+        $allDone = $true
+        foreach ($wk in $script:DownWorkers) {
+            if ($wk.Handle -and -not $wk.Handle.IsCompleted) { $allDone = $false; break }
+        }
+        if ($allDone) {
+            foreach ($wk in $script:DownWorkers) {
+                try { if ($wk.Handle) { $wk.Ps.EndInvoke($wk.Handle) | Out-Null } } catch { }
+                try { $wk.Ps.Dispose() } catch { }
+            }
+            $script:DownWorkers = @(); $script:DownQueue = $null
             $prg.Value = 1000
-            Log-Dst ("传输结束：成功 {0} 个，失败 {1} 个" -f $st.Done, $st.Failed)
+            Log-Dst ("传输结束：成功 {0} 个，失败 {1} 个" -f $sumD, $sumF)
             if ($st.Errors -and $st.Errors.Count) {
                 $n = 0
                 foreach ($e in $st.Errors) { $n++; if ($n -le 30) { Log-Dst "  ! $e" } }
@@ -2279,22 +2471,23 @@ function Stop-AllWorkers {
     try { if ($script:State.Listener) { $script:State.Listener.Close() } } catch { }
     try { if ($script:State.Listener) { $script:State.Listener.Abort() } } catch { }
 
-    $jobs = @(
-        @($script:ServerPs,   $script:ServerHandle),
-        @($script:PrepPs,     $script:PrepHandle),
-        @($script:DownPs,     $script:DownHandle)
-    )
-    foreach ($pair in $jobs) {
-        $ps = $pair[0]
+    # 旧机服务线程 + 新机下载线程：都是 N 个，逐个掐断
+    $workers = @()
+    foreach ($wk in @($script:SrvWorkers))  { if ($wk) { $workers += $wk } }
+    foreach ($wk in @($script:DownWorkers)) { if ($wk) { $workers += $wk } }
+    $workers += @{ Ps = $script:PrepPs; Handle = $script:PrepHandle }
+    foreach ($wk in $workers) {
+        $ps = $wk.Ps
         if (-not $ps) { continue }
         try { $ps.Stop() } catch { }            # 立刻掐断，不等它自己收尾
-        try { if ($pair[1]) { $ps.EndInvoke($pair[1]) | Out-Null } } catch { }
+        try { if ($wk.Handle) { $ps.EndInvoke($wk.Handle) | Out-Null } } catch { }
         try { $ps.Dispose() } catch { }
     }
     try { if ($script:SizePs) { $script:SizePs.Stop(); $script:SizePs.Dispose() } } catch { }
 
-    $script:ServerPs = $null; $script:PrepPs = $null
-    $script:DownPs   = $null; $script:SizePs = $null
+    $script:SrvWorkers = @(); $script:DownWorkers = @()
+    $script:DownQueue = $null; $script:SizePs = $null
+    $script:PrepPs = $null; $script:PrepHandle = $null
 }
 
 function Remove-NetRules([int]$port) {

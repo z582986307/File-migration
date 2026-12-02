@@ -209,6 +209,16 @@ foreach ($f in $files) {
         default       { Set-Content -LiteralPath $p -Value ("test payload for " + $f + "`r`n" + ('x' * 500)) -Encoding UTF8 }
     }
 }
+
+# A batch of many small files, so the concurrency test exercises the shared
+# queue with more jobs than workers and catches lost/duplicated items.
+$manyRoot = Join-Path $srcRoot 'many'
+[void](New-Item -ItemType Directory -Force -Path $manyRoot)
+for ($i = 0; $i -lt 400; $i++) {
+    Set-Content -LiteralPath (Join-Path $manyRoot ("f{0:D4}.txt" -f $i)) `
+        -Value ("small payload " + $i) -Encoding UTF8
+}
+
 $srcCount = @(Get-ChildItem -LiteralPath $srcRoot -Recurse -File).Count
 Ok ("source tree: {0} files at {1}" -f $srcCount, $srcRoot)
 
@@ -225,6 +235,7 @@ $state = [hashtable]::Synchronized(@{
     Items = @(); ItemSizes = [hashtable]::Synchronized(@{}); SizeDone = $false
     Done = 0; Bytes = [long]0; Failed = 0; Finished = $false
     Current = ''; Index = 0; Errors = $null
+    Counters = [hashtable]::Synchronized(@{})
 })
 
 $items = [object[]]@( @{ Type = 'Dir'; Src = $srcRoot; Rel = 'extra\testroot' } )
@@ -258,18 +269,36 @@ if (-not $port) { Bad 'no free port'; exit 1 }
 try { & netsh http delete urlacl url="http://+:$port/" 2>$null | Out-Null } catch { }
 try { & netsh http add urlacl url="http://+:$port/" user="s-1-1-0" 2>$null | Out-Null } catch { }
 
-$srvPs = $null
-$srvHandle = $null
+# Mirror the GUI: the main script owns the listener, N worker runspaces
+# each run the GetContext loop against it.
+$listener = New-Object System.Net.HttpListener
+$listener.Prefixes.Add("http://+:$port/")
 try {
-    $srvPs = [powershell]::Create()
-    [void]$srvPs.AddScript($blocks['ServerCode'])
-    [void]$srvPs.AddArgument($state)
-    [void]$srvPs.AddArgument($port)
-    $srvHandle = $srvPs.BeginInvoke()
+    $listener.Start()
 } catch {
-    Show-DeepError $_.Exception 'starting the server pipeline'
-    Bad 'could not start the server'
+    Show-DeepError $_.Exception 'starting the HttpListener'
+    Bad ("could not start the listener: " + $_.Exception.Message)
     exit 1
+}
+$state.Listener  = $listener
+$state.Listening = $true
+
+$TSrvConc     = 4
+$srvWorkers   = @()
+for ($w = 1; $w -le $TSrvConc; $w++) {
+    try {
+        $sps = [powershell]::Create()
+        [void]$sps.AddScript($blocks['ServerCode'])
+        [void]$sps.AddArgument($state)
+        [void]$sps.AddArgument($listener)
+        [void]$sps.AddArgument($w)
+        $sh = $sps.BeginInvoke()
+        $srvWorkers += @{ Ps = $sps; Handle = $sh }
+    } catch {
+        Show-DeepError $_.Exception 'starting a server worker'
+        Bad 'could not start a server worker'
+        exit 1
+    }
 }
 
 $up = $false
@@ -338,29 +367,71 @@ foreach ($l in $lines) {
 }
 Ok ("built {0} download jobs" -f $jobs.Count)
 
+# The real downloader now pulls from a shared queue with N workers, exactly
+# like the GUI does. Each worker only writes its own counter keys, so the
+# test sums them the same way the GUI timer does.
+function Sum-Counters {
+    param($Counters)
+    $b = [long]0; $d = [long]0; $f = [long]0
+    foreach ($k in @($Counters.Keys)) {
+        if (-not $k) { continue }
+        $v = [long]$Counters[$k]
+        switch ($k.Substring(0, 1)) {
+            'b' { $b += $v }
+            'd' { $d += $v }
+            'f' { $f += $v }
+        }
+    }
+    return @{ Bytes = $b; Done = $d; Failed = $f }
+}
+
+$TDstConc = 4
 function Start-Download {
     param($Jobs)
     $state.Done = 0; $state.Bytes = [long]0; $state.Failed = 0
     $state.Finished = $false
-    $state.Errors = New-Object 'System.Collections.Generic.List[string]'
-    $ps = $null
-    try {
-        $ps = [powershell]::Create()
-        [void]$ps.AddScript($blocks['DownCode'])
-        [void]$ps.AddArgument($state)
-        [void]$ps.AddArgument($Jobs)
-        [void]$ps.AddArgument($port)
-        [void]$ps.AddArgument('127.0.0.1')
-        [void]$ps.AddArgument('424242')
-        $h = $ps.BeginInvoke()
-    } catch {
-        Show-DeepError $_.Exception 'starting the downloader'
-        return $false
+    $state.Counters = [hashtable]::Synchronized(@{})
+    $state.Errors = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+
+    $queue = New-Object 'System.Collections.Concurrent.BlockingCollection[object]' -ArgumentList 20000
+    foreach ($j in $Jobs) { $queue.Add($j) }
+    $queue.CompleteAdding()
+
+    try { [System.Threading.ThreadPool]::SetMinThreads(64, 64) } catch { }
+    try { [System.Net.ServicePointManager]::DefaultConnectionLimit = [Math]::Max(16, $TDstConc * 2) } catch { }
+
+    $workers = @()
+    for ($w = 1; $w -le $TDstConc; $w++) {
+        $ps = $null
+        try {
+            $ps = [powershell]::Create()
+            [void]$ps.AddScript($blocks['DownCode'])
+            [void]$ps.AddArgument($state)
+            [void]$ps.AddArgument($queue)
+            [void]$ps.AddArgument($port)
+            [void]$ps.AddArgument('127.0.0.1')
+            [void]$ps.AddArgument('424242')
+            [void]$ps.AddArgument($w)
+            $h = $ps.BeginInvoke()
+            $workers += @{ Ps = $ps; Handle = $h }
+        } catch {
+            Show-DeepError $_.Exception 'starting a downloader worker'
+            return $false
+        }
     }
     $guard = 0
-    while (-not $h.IsCompleted -and $guard -lt 3000) { Start-Sleep -Milliseconds 100; $guard++ }
-    try { $ps.EndInvoke($h) | Out-Null } catch { }
-    try { $ps.Dispose() } catch { }
+    while ($guard -lt 3000) {
+        $all = $true
+        foreach ($wk in $workers) { if (-not $wk.Handle.IsCompleted) { $all = $false; break } }
+        if ($all) { break }
+        Start-Sleep -Milliseconds 100; $guard++
+    }
+    foreach ($wk in $workers) {
+        try { $wk.Ps.EndInvoke($wk.Handle) | Out-Null } catch { }
+        try { $wk.Ps.Dispose() } catch { }
+    }
+    $sum = Sum-Counters $state.Counters
+    $state.Bytes = $sum.Bytes; $state.Done = $sum.Done; $state.Failed = $sum.Failed
     return $true
 }
 function Get-Hash([string]$p) {
@@ -369,7 +440,7 @@ function Get-Hash([string]$p) {
 }
 
 if (-not (Start-Download $jobs)) { Bad 'downloader failed to start'; exit 1 }
-if ($state.Failed -eq 0) { Ok ("download finished: {0} ok, 0 failed" -f $state.Done) }
+if ($state.Failed -eq 0) { Ok ("download finished with {0} workers: {1} ok, 0 failed" -f $TDstConc, $state.Done) }
 else {
     Bad ("download finished: {0} ok, {1} failed" -f $state.Done, $state.Failed)
     foreach ($e in $state.Errors) { Write-Host ("           " + $e) -ForegroundColor Red }
@@ -394,6 +465,18 @@ foreach ($f in $files) {
 }
 if ($mismatch -eq 0) { Ok ("all {0} files are byte-identical" -f $files.Count) }
 else { Bad ("{0} file(s) differ" -f $mismatch) }
+
+# The 400-file batch must come through complete and correct too - this is
+# what proves the shared queue did not drop or duplicate a job.
+$manyBad = 0
+for ($i = 0; $i -lt 400; $i++) {
+    $name = ("f{0:D4}.txt" -f $i)
+    $sh = Get-Hash (Join-Path $manyRoot $name)
+    $dh = Get-Hash (Join-Path $dstRoot ("many\" + $name))
+    if ($sh -ne $dh) { $manyBad++ }
+}
+if ($manyBad -eq 0) { Ok 'all 400 batched files are byte-identical' }
+else { Bad ("{0} of 400 batched files differ" -f $manyBad) }
 
 # ------------------------------------------------------------------
 # 8. resume
@@ -432,9 +515,11 @@ Step 'cleanup'
 $state.Stop = $true
 try { if ($state.Listener) { $state.Listener.Close() } } catch { }
 Start-Sleep -Milliseconds 500
-try { $srvPs.Stop() } catch { }
-try { if ($srvHandle) { $srvPs.EndInvoke($srvHandle) | Out-Null } } catch { }
-try { $srvPs.Dispose() } catch { }
+foreach ($wk in $srvWorkers) {
+    try { $wk.Ps.Stop() } catch { }
+    try { if ($wk.Handle) { $wk.Ps.EndInvoke($wk.Handle) | Out-Null } } catch { }
+    try { $wk.Ps.Dispose() } catch { }
+}
 try { & netsh http delete urlacl url="http://+:$port/" 2>$null | Out-Null } catch { }
 Remove-Item -LiteralPath $srcRoot, $dstRoot -Recurse -Force -ErrorAction SilentlyContinue
 Ok 'test folders removed, port released'
