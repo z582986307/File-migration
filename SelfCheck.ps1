@@ -197,7 +197,8 @@ if (-not $ast) {
 
         # pull the function definitions out of the GUI script and load them here
         $wanted = @('Safe-Name','Get-ChildNodes','Set-NodeTreeChecked','Update-NodeState',
-                    'Refresh-Ancestors','Collect-CheckedNodes','Node-ToPrepItem','Node-ToInvItem')
+                    'Refresh-Ancestors','Collect-CheckedNodes','Node-ToPrepItem','Node-ToInvItem',
+                    'Build-DestMap','Resolve-Dest')
         $defs = New-Object System.Collections.Generic.List[string]
         $all  = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
         foreach ($fn in $all) {
@@ -335,6 +336,41 @@ if (-not $ast) {
             Update-NodeState $disk
             if ($disk.Checked -eq $false) { Ok 'T5b unchecking one subfolder unchecks the disk itself' }
             else { Bad 'T5b the disk stayed checked after a subfolder was unchecked'; $logicFail++ }
+
+            # T6: the dest-map chain that silently dropped every disk file.
+            # Build-DestMap reads the row tag as an inventory item and keys the
+            # map by rel; Resolve-Dest must then land a file rel inside it.
+            $script:InvMap = @{}
+            $script:OldUserCache = 'U'
+            $liItem = @{ id = 'disk.extra\E_root'; group = 'g'; label = 'Disk E'
+                         rel = 'extra\E_root'; src = 'E:\'; size = 0 }
+            $script:InvMap['extra\E_root'] = $liItem
+            $li = New-Object System.Windows.Forms.ListViewItem('Disk E')
+            $li.Tag = @{ Id = $liItem.id; Rel = $liItem.rel }   # what Fill-TargetList stores
+            $li.Checked = $true
+            $lv = New-Object System.Windows.Forms.ListView
+            [void]$lv.Items.Add($li)
+            # Build-DestMap reads script-scope form state; neutralise the two
+            # radios and the two text boxes so the original-path branch is used.
+            $script:rb2 = New-Object System.Windows.Forms.RadioButton
+            $script:rb3 = New-Object System.Windows.Forms.RadioButton
+            $script:txtMap = New-Object System.Windows.Forms.TextBox
+            $script:txtRoot = New-Object System.Windows.Forms.TextBox
+            $script:lvDst = $lv
+            $dm = Build-DestMap
+            if ($dm.Count -eq 1 -and $dm.ContainsKey('extra\E_root')) {
+                Ok 'T6 Build-DestMap keys a checked disk by its rel'
+            } else {
+                Bad ("T6 Build-DestMap ignored the checked disk (entries: " + $dm.Count + ")")
+                $logicFail++
+            }
+            $d = Resolve-Dest 'extra\E_root\sub\a.txt' $dm 'U'
+            if ($d -eq 'E:\sub\a.txt') { Ok 'T6b Resolve-Dest lands the file under the disk root' }
+            else { Bad ("T6b Resolve-Dest gave '" + $d + "', expected E:\sub\a.txt"); $logicFail++ }
+
+            $d2 = Resolve-Dest 'users\U\Desktop\x.txt' $dm 'U'
+            if ($d2 -eq (Join-Path $HOME 'Desktop\x.txt')) { Ok 'T6c user-file rels still resolve to the profile' }
+            else { Bad ("T6c user rel resolved to '" + $d2 + "'"); $logicFail++ }
         }
     } catch {
         Bad ("logic test harness threw: " + $_.Exception.Message)
@@ -445,6 +481,32 @@ if ($text -match 'ReadWriteTimeout\s*=\s*0\b') {
     Bad 'ReadWriteTimeout is set to 0 - that throws at runtime; use [System.Threading.Timeout]::Infinite'
 } else {
     Ok 'no ReadWriteTimeout = 0 (would throw instead of meaning "no timeout")'
+}
+
+# The target list tags each row with @{ Id; Rel }. Build-DestMap must read
+# ->['Rel'] out of it. When the tag held the bare id the lookup always missed,
+# every disk/custom-folder file was silently dropped and the UI still said
+# "migration complete" - shipped once already.
+if ($text -match '\$li\.Tag\s*=\s*@\{\s*Id\s*=') {
+    Ok 'target rows carry both Id and Rel so size backfill and dest mapping both work'
+} else {
+    Bad 'Fill-TargetList does not set $li.Tag = @{ Id; Rel } - dest mapping would break'
+}
+if ($text -match '\$rel\s*=\s*\[string\]\$li\.Tag\s*(\r?\n|;|\)|$)') {
+    Bad 'Build-DestMap reads the tag as a plain rel - the tag is a hashtable, use ["Rel"]'
+} else {
+    Ok 'Build-DestMap does not treat the raw tag as a rel'
+}
+if ($text -match '\$li\.Tag\[.Rel.\]') {
+    Ok 'Build-DestMap pulls Rel out of the tagged row'
+} else {
+    Bad 'Build-DestMap never uses the tagged Rel - disk mappings would silently match nothing'
+}
+# A file whose dest cannot be resolved must be counted, not silently skipped
+if ($text -match 'if\s*\(-not\s*\$dest\)\s*\{\s*\$skipped\+\+') {
+    Ok 'files with no resolvable destination are counted instead of dropped silently'
+} else {
+    Bad 'unresolvable files are skipped without a count - a whole failed migration can look like success'
 }
 
 # ------------------------------------------------------------------

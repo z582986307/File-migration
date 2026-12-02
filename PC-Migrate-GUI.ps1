@@ -6,7 +6,7 @@
     旧机：在树里勾选要提供出去的内容
           · 每个分类前面有勾选框，点一下整组全选 / 全不选
           · 「其他磁盘」下的每个盘可以逐层展开，一直钻到具体文件夹，勾哪层搬哪层
-          → 点「启动接收服务」→ 记下窗口上的 IP 和配对码。
+          → 点「启动发送服务」→ 记下窗口上的 IP 和配对码。
     新机：输入旧机 IP 和配对码 → 连接 → 核对要搬的内容 → 开始迁移。
 
     数据通道：新机通过局域网 HTTP 直接从旧机原始位置拉取文件，旧机不必额外腾出大块磁盘，
@@ -1147,11 +1147,11 @@ $lbSrcInfo = New-Object System.Windows.Forms.Label
 $lbSrcInfo.Location = New-Object System.Drawing.Point(16, 10)
 $lbSrcInfo.Size = New-Object System.Drawing.Size(908, 44)
 $lbSrcInfo.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
-$lbSrcInfo.Text = '尚未启动。勾选要提供出去的内容（点分类前的勾选框可整组全选/全不选；展开「其他磁盘」里的盘可以钻到具体文件夹），然后点「启动接收服务」。'
+$lbSrcInfo.Text = '尚未启动。勾选要提供出去的内容（点分类前的勾选框可整组全选/全不选；展开「其他磁盘」里的盘可以钻到具体文件夹），然后点「启动发送服务」。'
 $pSrc.Controls.Add($lbSrcInfo)
 
 $btnStart  = New-Object System.Windows.Forms.Button
-$btnStart.Text = '启动接收服务'; $btnStart.Location = New-Object System.Drawing.Point(16, 58)
+$btnStart.Text = '启动发送服务'; $btnStart.Location = New-Object System.Drawing.Point(16, 58)
 $btnStart.Size = New-Object System.Drawing.Size(128, 32)
 $btnStopS  = New-Object System.Windows.Forms.Button
 $btnStopS.Text = '停止'; $btnStopS.Location = New-Object System.Drawing.Point(152, 58)
@@ -1159,16 +1159,10 @@ $btnStopS.Size = New-Object System.Drawing.Size(70, 32); $btnStopS.Enabled = $fa
 $btnSize   = New-Object System.Windows.Forms.Button
 $btnSize.Text = '重新计算大小'; $btnSize.Location = New-Object System.Drawing.Point(230, 58)
 $btnSize.Size = New-Object System.Drawing.Size(118, 32)
-$btnChkAll = New-Object System.Windows.Forms.Button
-$btnChkAll.Text = '全部全选 / 全不选'; $btnChkAll.Location = New-Object System.Drawing.Point(356, 58)
-$btnChkAll.Size = New-Object System.Drawing.Size(148, 32)
 $btnAddD   = New-Object System.Windows.Forms.Button
-$btnAddD.Text = '添加自定义文件夹…'; $btnAddD.Location = New-Object System.Drawing.Point(512, 58)
+$btnAddD.Text = '添加自定义文件夹…'; $btnAddD.Location = New-Object System.Drawing.Point(356, 58)
 $btnAddD.Size = New-Object System.Drawing.Size(158, 32)
-$btnExpand = New-Object System.Windows.Forms.Button
-$btnExpand.Text = '展开 / 折叠分类'; $btnExpand.Location = New-Object System.Drawing.Point(678, 58)
-$btnExpand.Size = New-Object System.Drawing.Size(148, 32)
-foreach ($b in @($btnStart, $btnStopS, $btnSize, $btnChkAll, $btnAddD, $btnExpand)) { $pSrc.Controls.Add($b) }
+foreach ($b in @($btnStart, $btnStopS, $btnSize, $btnAddD)) { $pSrc.Controls.Add($b) }
 
 $treeSrc = New-Object System.Windows.Forms.TreeView
 $treeSrc.Location = New-Object System.Drawing.Point(16, 100)
@@ -1584,29 +1578,9 @@ function Fill-TreeSource {
     foreach ($g in $treeSrc.Nodes) { Update-NodeState $g }
     $treeSrc.EndUpdate()
 
-    # 分类展开，并且把每块盘的**第一层文件夹直接列出来**。
-    #
-    # 这一步很关键：以前磁盘节点是懒加载的，要用户自己去点那个小小的
-    # 加号才展开，结果就是「看不到磁盘下的文件夹、选不了」。
-    # 实测每块盘第一层只有十来个文件夹（D 盘 15 个、Z 盘 13 个），
-    # 一次列出来几乎不花时间，就不该让用户多点一下。
-    # 更深层仍然按需展开，避免遍历整块盘。
-    $treeSrc.BeginUpdate()
-    try {
-        foreach ($g in $treeSrc.Nodes) {
-            $g.Expand()
-            foreach ($c in $g.Nodes) {
-                if ($c.Tag['Kind'] -eq 'DiskRoot') {
-                    try { $c.Expand() } catch {
-                        Log-Src ("展开 " + $c.Text + " 失败：" + $_.Exception.Message)
-                    }
-                }
-            }
-        }
-    } finally {
-        $treeSrc.EndUpdate()
-    }
-
+    # 全部保持折叠。以前这里会把分类和每块盘的第一层都展开，
+    # 一打开就是满满一屏，反而看不清有多少分类、各选了多少。
+    # 交给用户自己点箭头展开。
     Start-SizeScan
 }
 
@@ -1805,7 +1779,13 @@ function Fill-TargetList($inv) {
         $li = New-Object System.Windows.Forms.ListViewItem([string]$it.label)
         $li.SubItems.Add('…') | Out-Null
         $li.Group = $groups[$g]
-        $li.Tag = [string]$it.id
+        # Tag 里放 id 和 rel 两个字符串：大小回填按 id 匹配，目标映射按 rel 匹配。
+        # 以前只存了 id，而 Build-DestMap 却把它当 rel 去查 destMap，于是
+        # 「其他磁盘 / 自定义文件夹」勾了也匹配不到落点，文件被静默丢掉，
+        # 界面上还显示「迁移完成」。
+        # 注意：$it 是 ConvertFrom-Json 出来的对象，只能用 .rel 取，
+        # 不能用 $it['rel']（那种写法对 PSCustomObject 会返回空）。
+        $li.Tag = @{ Id = [string]$it.id; Rel = [string]$it.rel }
         $li.Checked = $true
         $lvDst.Items.Add($li) | Out-Null
     }
@@ -1820,7 +1800,7 @@ function Refresh-TargetSizes([string]$ip, [int]$port, [string]$code) {
         # 用动态成员访问（sizes 后面直接跟 $id）取不到值。
         $props = @($r.sizes.PSObject.Properties)
         foreach ($li in $lvDst.Items) {
-            $id = [string]$li.Tag
+            $id = [string]$li.Tag['Id']
             foreach ($p in $props) {
                 if ($p.Name -eq $id) {
                     $v = [long]$p.Value
@@ -1836,7 +1816,7 @@ function Build-DestMap {
     $m = @{}
     foreach ($li in $lvDst.Items) {
         if (-not $li.Checked) { continue }
-        $rel = [string]$li.Tag
+        $rel  = [string]$li.Tag['Rel']
         if ($rel -notlike 'extra\*') { continue }
         $meta = $script:InvMap[$rel]
         if (-not $meta) { continue }
@@ -1960,6 +1940,7 @@ function Start-Transfer {
 
     $total = [long]0
     $count = 0
+    $skipped = 0
     $script:DownCount = 0
     $null = $sr.ReadLine()          # 第一行是条数
     while ($null -ne ($line = $sr.ReadLine())) {
@@ -1972,7 +1953,10 @@ function Start-Transfer {
         $size = [long]$parts[1]
         $rel  = $parts[2]
         $dest = Resolve-Dest $rel $destMap $script:OldUserCache
-        if (-not $dest) { continue }
+        # 解析不出落点就说明这项没被勾上、或者新机上找不到对应盘。
+        # 必须计数并报出来——以前是静默 continue，用户看到的是「没有文件」
+        # 或者干脆显示「迁移完成」，却一个字节都没传。
+        if (-not $dest) { $skipped++; continue }
         $job = @{ Rel = $rel; Idx = $idx; Size = $size; Dest = $dest }
         # 队列满了就在这等到有空位（背压）。用带超时的 TryAdd 而不是
         # Add，是为了在用户点「取消」时能及时醒过来——否则工作线程先退出了，
@@ -1995,10 +1979,16 @@ function Start-Transfer {
 
     if ($count -eq 0) {
         try { $queue.CompleteAdding() } catch { }
-        Log-Dst '没有匹配到文件。'
+        if ($skipped -gt 0) {
+            Log-Dst ("没有可传输的文件：{0} 个文件找不到落点，已全部跳过。" -f $skipped)
+            Note ("一个文件都没传：{0} 个文件在新机上找不到对应位置。`n`n下面的「落点」选对了吗？`n· 旧机 D 盘的文件，新机也叫 D → 选「还原到旧机上的原路径」`n· 旧机 D 盘在新机叫 E → 选「盘符映射」填 D=E`n· 新机根本没有这个盘 → 选「全部放到一个目录」并指定一个文件夹" -f $skipped)
+        } else {
+            Log-Dst '没有匹配到文件。'
+        }
         $btnGo.Enabled = $true; $btnCancel.Enabled = $false; return
     }
     Log-Dst ("待传输 {0} 个文件，共 {1}" -f $count, (FS $total))
+    if ($skipped -gt 0) { Log-Dst ("跳过 {0} 个文件（新机上找不到落点）" -f $skipped) }
 
     # 清单发完，告诉工作线程不会再有了；队列里剩余的他们会接着做完
     try { $queue.CompleteAdding() } catch { }
@@ -2324,42 +2314,6 @@ $btnSrc.Add_Click({
 })
 
 $btnDst.Add_Click({ $pDst.Visible = $true; $pDst.BringToFront(); $pMode.Visible = $false })
-
-$btnChkAll.Add_Click({
-    $allChecked = $true
-    foreach ($g in $treeSrc.Nodes) { if (-not $g.Checked) { $allChecked = $false; break } }
-    $want = -not $allChecked
-    $guard = $script:TreeGuard
-    $script:TreeGuard = $true
-    try {
-        foreach ($g in $treeSrc.Nodes) {
-            foreach ($c in $g.Nodes) { $c.Checked = $want }
-            Set-NodeTreeChecked $g $want
-            $g.Checked = $want
-        }
-    } finally { $script:TreeGuard = $guard }
-    foreach ($g in $treeSrc.Nodes) { Update-NodeState $g }
-})
-
-$btnExpand.Add_Click({
-    # 展开时连每块盘的第一层也一起展开（只有十来个条目，很快），
-    # 这样一眼就能看到盘里的文件夹。更深的层级仍然手动点。
-    $anyCollapsed = $false
-    foreach ($g in $treeSrc.Nodes) { if (-not $g.IsExpanded) { $anyCollapsed = $true; break } }
-    $treeSrc.BeginUpdate()
-    try {
-        if ($anyCollapsed) {
-            foreach ($g in $treeSrc.Nodes) {
-                $g.Expand()
-                foreach ($c in $g.Nodes) {
-                    if ($c.Tag['Kind'] -eq 'DiskRoot') { try { $c.Expand() } catch { } }
-                }
-            }
-        } else {
-            foreach ($g in $treeSrc.Nodes) { $g.Collapse() }
-        }
-    } finally { $treeSrc.EndUpdate() }
-})
 
 $btnSize.Add_Click({ Start-SizeScan; Log-Src '正在重新统计大小…' })
 
