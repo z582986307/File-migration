@@ -71,6 +71,21 @@ $cs = @'
 using System;
 using System.IO;
 using System.Diagnostics;
+using System.Reflection;
+
+// Give the binary a real identity. An exe with no company/product/version
+// information looks anonymous, and "anonymous self-extracting launcher that
+// drops a .ps1 and starts PowerShell" is exactly the shape heuristics flag.
+// Version info does not make a file trusted, but it does stop the "no publisher
+// and no metadata at all" pattern, and it lets the user recognise the program
+// in the whitelist dialogs.
+[assembly: AssemblyTitle("PC-Migrate-GUI")]
+[assembly: AssemblyProduct("PC Migrate")]
+[assembly: AssemblyDescription("PC Migrate - transfer files between two Windows PCs over the LAN")]
+[assembly: AssemblyCompany("PC Migrate")]
+[assembly: AssemblyCopyright("PC Migrate")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 class PCMigrateLauncher
 {

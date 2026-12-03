@@ -387,6 +387,17 @@ function Sum-Counters {
     return @{ Bytes = $b; Done = $d; Failed = $f }
 }
 
+# Bytes actually pulled off the wire (excludes files skipped because they were
+# already complete). Used to prove resume does not re-transfer finished files.
+function Sum-Net {
+    param($Counters, [int]$Conc)
+    $n = [long]0
+    for ($i = 1; $i -le $Conc; $i++) {
+        if ($Counters.ContainsKey("n$i")) { $n += [long]$Counters["n$i"] }
+    }
+    return $n
+}
+
 $TDstConc = 4
 # The GUI no longer builds a job list on the UI thread: a producer runspace
 # (FeedCode) waits for the listing, resolves each destination and feeds the
@@ -445,6 +456,7 @@ function Start-Download {
             [void]$ps.AddArgument('424242')
             [void]$ps.AddArgument($w)
             [void]$ps.AddArgument([Math]::Max(16, $TDstConc * 2))
+            [void]$ps.AddArgument($false)
             $h = $ps.BeginInvoke()
             $workers += @{ Ps = $ps; Handle = $h }
         } catch {
@@ -556,10 +568,14 @@ $fix2 = (Get-Hash $v2) -eq (Get-Hash (Join-Path $srcRoot 'hello.txt'))
 if ($fix1) { Ok 'deleted file was re-fetched, hash matches' } else { Bad 'deleted file was not restored correctly' }
 if ($fix2) { Ok 'truncated file was completed, hash matches' } else { Bad 'truncated file is still wrong after resume' }
 
-# idempotent: a third run should not re-transfer complete files
+# idempotent: a third run should not re-download complete files.
+# $state.Bytes counts every file that is now complete (that is what the progress
+# bar needs), so it legitimately goes up even when nothing is fetched. The real
+# question is whether any bytes came off the wire, which is what n<id> records.
 [void](Start-Download $jobs)
-if ($state.Failed -eq 0 -and $state.Bytes -eq 0) { Ok 'a further run transfers nothing (idempotent)' }
-elseif ($state.Failed -eq 0) { Info ("a further run still moved {0} bytes (acceptable but worth a look)" -f $state.Bytes) }
+$net = Sum-Net $state.Counters $TDstConc
+if ($state.Failed -eq 0 -and $net -eq 0) { Ok 'a further run re-downloaded nothing (idempotent)' }
+elseif ($state.Failed -eq 0) { Info ("a further run still pulled {0} bytes off the wire (worth a look)" -f $net) }
 else { Bad ("a further run failed {0}" -f $state.Failed) }
 
 # ------------------------------------------------------------------

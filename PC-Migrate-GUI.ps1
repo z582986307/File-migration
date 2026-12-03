@@ -1091,14 +1091,19 @@ $State.Listening = $false
 #  这样不用加锁也不会丢数。
 # ==================================================================
 $DownCode = @'
-param($State, $Queue, $Port, $IP, $Code, $WorkerId, $ConnLimit)
+param($State, $Queue, $Port, $IP, $Code, $WorkerId, $ConnLimit, $NoOverwrite)
 $id   = [string]$WorkerId
 $bKey = 'b' + $id
 $dKey = 'd' + $id
 $fKey = 'f' + $id
 $bytes  = [long]0
+$net    = [long]0
 $done   = [long]0
 $failed = [long]0
+# n<id> = 真正从网络下载下来的字节数（不含「上次已经传好、这次跳过」的部分）。
+# 进度条用的是 b<id>（把已完成的文件也算进去，续传时百分比才对得起来），
+# 这个 n<id> 只用来验证「已传完的文件确实没有被重复下载」。
+$nKey = 'n' + $id
 # 1MB 缓冲区只分配一次，循环里反复用
 $buf = New-Object byte[] (1MB)
 
@@ -1134,11 +1139,43 @@ while (-not $State.Stop) {
 
     $ok   = $false
     $tryN = 0
+    # 这个文件已经计进 $bytes 的字节数。半途失败再重试时，前面那部分不能
+    # 重复累加，否则进度会一路虚涨；断点续传时要把它算进来，进度才不会倒退。
+    $counted = [long]0
+    # 目标目录下先写 xxx.part，传完再改名成正式名字。
+    # 好处：断在中途时，正式文件名下永远是一个完整可用的文件，不会留下一个
+    # 长度不对、内容缺半截的假文件；下次续传也从 .part 接着写，不碰正式文件。
+    $part = "$dest.part"
     while (-not $ok -and $tryN -lt 3 -and -not $State.Stop) {
         $tryN++
         $have = [long]0
-        try { if (Test-Path -LiteralPath $dest) { $have = ([System.IO.FileInfo]::new([string]$dest)).Length } } catch { }
-        if ($have -eq $size -and $size -gt 0) { $ok = $true; break }
+        # 正式文件已经存在且大小对：说明上次已经传完了，直接跳过（不重复传）。
+        $doneHere = $false
+        try {
+            if (Test-Path -LiteralPath $dest) {
+                if (([System.IO.FileInfo]::new([string]$dest)).Length -eq $size -and $size -gt 0) { $doneHere = $true }
+            }
+        } catch { }
+        if ($doneHere) {
+            $bytes += ($size - $counted); $counted = $size
+            $State.Counters[$bKey] = $bytes
+            $ok = $true; break
+        }
+        # 勾了「不覆盖新机上已有的同名文件」：只要这个文件在新机上已经有了
+        # （哪怕大小和旧机不一样），就原样留着，不传也不改。
+        if ($NoOverwrite) {
+            $exists = $false
+            try { $exists = Test-Path -LiteralPath $dest } catch { }
+            if ($exists) {
+                $bytes += ($size - $counted); $counted = $size
+                $State.Counters[$bKey] = $bytes
+                $ok = $true; break
+            }
+        }
+        # 没传完的临时文件就是断点，从它的长度接着传。
+        try { if (Test-Path -LiteralPath $part) { $have = ([System.IO.FileInfo]::new([string]$part)).Length } } catch { }
+        if ($have -gt $size) { $have = [long]0 }    # 异常残片，宁可重来
+        if ($have -gt $counted) { $bytes += ($have - $counted); $counted = $have; $State.Counters[$bKey] = $bytes }
         try {
             $url = "http://$IP`:$Port/api/file?code=$Code&i=$idx"
             $rq = [System.Net.HttpWebRequest]::Create($url)
@@ -1162,15 +1199,19 @@ while (-not $State.Stop) {
                 $rs  = $rq.GetResponse()
                 $in  = $rs.GetResponseStream()
                 $mode = if ($have -gt 0 -and $have -lt $size) { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }
-                $outs = [System.IO.FileStream]::new([string]$dest, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                $outs = [System.IO.FileStream]::new([string]$part, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
                 while ($true) {
                     if ($State.Stop) { break }
                     $r = $in.Read($buf, 0, $buf.Length)
                     if ($r -le 0) { break }
                     $outs.Write($buf, 0, $r)
-                    $bytes += $r
+                    $bytes += $r; $counted += $r; $net += $r
                     $State.Counters[$bKey] = $bytes
+                    $State.Counters[$nKey] = $net
                 }
+                # 把数据真正刷到盘上再改名：万一就在这会儿断电/重启，改名前
+                # 的 .part 还是完好的断点，不会被当成传完。
+                try { $outs.Flush($true) } catch { }
             } finally {
                 # 必须保证关掉：以前读中途抛异常时这个 FileStream 一直开着，
                 # 目标文件被本进程独占锁住，接着重试自己都打不开（别的程序
@@ -1179,9 +1220,24 @@ while (-not $State.Stop) {
                 if ($in)   { try { $in.Dispose() }   catch { } }
                 if ($rs)   { try { $rs.Dispose() }   catch { } }
             }
-            $now = ([System.IO.FileInfo]::new([string]$dest)).Length
-            if ($now -eq $size) { $ok = $true }
-            else { $State.Errors.Add("$rel 大小不符（$now / $size）") }
+            $now = ([System.IO.FileInfo]::new([string]$part)).Length
+            if ($now -eq $size) {
+                # 长度正好，落成正式文件。目标已存在时用 File.Replace（NTFS 上是
+                # 原子替换），不存在时用 Move；两条路都不会留下「半截的正式文件」，
+                # 半截的内容始终只在 .part 里。
+                if (Test-Path -LiteralPath $dest) {
+                    try {
+                        [System.IO.File]::Replace([string]$part, [string]$dest, $null)
+                    } catch {
+                        [System.IO.File]::Copy([string]$part, [string]$dest, $true)
+                        Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+                    }
+                } else {
+                    [System.IO.File]::Move([string]$part, [string]$dest)
+                }
+                $ok = $true
+            }
+            else { $State.Errors.Add("$rel 只传了 $now / $size 字节，下次接着传") }
         } catch {
             $State.Errors.Add("$rel 第 $tryN 次失败：$($_.Exception.Message)")
             Start-Sleep -Seconds 2
@@ -1231,6 +1287,7 @@ try {
             $s  = $sr.ReadToEnd() | ConvertFrom-Json
             $sr.Dispose(); $rs.Dispose()
             $State.SourceFiles = [long]$s.files
+            $State.SourceBytes = [long]$s.bytes
             $dead = 0
             if ($s.ready) { $ready = $true; break }
         } catch {
@@ -1361,6 +1418,7 @@ $script:State = [hashtable]::Synchronized(@{
     # 新机：出清单的线程（生产者）的进度，界面定时器只读这些。
     Phase        = ''
     SourceFiles  = [long]0
+    SourceBytes  = [long]0
     PlannedBytes = [long]0
     PlannedCount = 0
     Skipped      = 0
@@ -1492,17 +1550,24 @@ $pSrc.Controls.Add($treeSrc)
 # 并发数：同时开几个下载/服务线程。文件多但都很小时，并发数越大越能
 # 掩盖每个文件的往返开销；单个大文件为主时，调大帮助不大。
 $pSrc.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
-    Text = '并发数'; Location = New-Object System.Drawing.Point(16, 426); Size = New-Object System.Drawing.Size(56, 22) }))
+    Text = '并发数'; Location = New-Object System.Drawing.Point(16, 400); Size = New-Object System.Drawing.Size(56, 22) }))
 $cmbSrvConc = New-Object System.Windows.Forms.ComboBox
 $cmbSrvConc.DropDownStyle = 'DropDownList'
-$cmbSrvConc.Location = New-Object System.Drawing.Point(76, 423); $cmbSrvConc.Size = New-Object System.Drawing.Size(110, 24)
+$cmbSrvConc.Location = New-Object System.Drawing.Point(76, 397); $cmbSrvConc.Size = New-Object System.Drawing.Size(110, 24)
 [void]$cmbSrvConc.Items.AddRange(@('自动', '4', '8', '16', '32'))
 $cmbSrvConc.SelectedIndex = 0
 $pSrc.Controls.Add($cmbSrvConc)
 $pSrc.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
     Text = '（文件很多很小时调大，单个大文件为主时帮助不大）'
-    Location = New-Object System.Drawing.Point(194, 426); Size = New-Object System.Drawing.Size(430, 22)
+    Location = New-Object System.Drawing.Point(194, 400); Size = New-Object System.Drawing.Size(430, 22)
     ForeColor = $cDim }))
+
+# 旧机也要有进度条：新机在传的时候，旧机窗口上只能看到「已发送 xx」的文字，
+# 没有直观的进度。两边看到的是同一件事，就该都有进度条。
+$prgSrc = New-Object System.Windows.Forms.ProgressBar
+$prgSrc.Location = New-Object System.Drawing.Point(16, 426); $prgSrc.Size = New-Object System.Drawing.Size(908, 22)
+$prgSrc.Minimum = 0; $prgSrc.Maximum = 1000
+$pSrc.Controls.Add($prgSrc)
 
 $lbSrcStatus = New-Object System.Windows.Forms.Label
 $lbSrcStatus.Location = New-Object System.Drawing.Point(16, 454)
@@ -1748,12 +1813,27 @@ function Update-NodeState($node) {
     $on  = 0
     foreach ($c in $kids) { if ($c.Checked) { $on++ } }
 
-    if ($node.Tag['Kind'] -eq 'Group') {
-        $key = $node.Tag['Key']
-        $node.Text = "$key          （已选 $on / $tot）"
-        if ($tot -eq 0) { $node.Checked = $false } else { $node.Checked = ($on -eq $tot) }
-    } elseif ($tot -gt 0) {
-        $node.Checked = ($on -eq $tot)
+    # 赋值给 $node.Checked 会触发 AfterCheck，而 AfterCheck 的职责是把新状态
+    # 「连带子孙」铺下去。这个方法只是照着子节点算父节点该显示成什么，绝不该
+    # 反过来去动子节点：一旦父节点没被全选（比如用户只勾了 5 项里的 2 项），
+    # 这里就会把它置成 $false，AfterCheck 立刻跟着把 5 项子节点全部取消——
+    # 用户勾好的选择凭空消失。定时器在大小统计完成时会调这个方法，所以表现
+    # 就是「勾完文件夹，过一会儿勾选自己没了」。
+    # Refresh-Ancestors 那条路径本来就有 TreeGuard 挡着（见 AfterCheck），
+    # 唯独定时器这条没有，所以这里自己兜住，并且要保存/恢复而不是硬置 $false，
+    # 免得把外层已经置上的 TreeGuard 拆掉。
+    $guard = $script:TreeGuard
+    $script:TreeGuard = $true
+    try {
+        if ($node.Tag['Kind'] -eq 'Group') {
+            $key = $node.Tag['Key']
+            $node.Text = "$key          （已选 $on / $tot）"
+            if ($tot -eq 0) { $node.Checked = $false } else { $node.Checked = ($on -eq $tot) }
+        } elseif ($tot -gt 0) {
+            $node.Checked = ($on -eq $tot)
+        }
+    } finally {
+        $script:TreeGuard = $guard
     }
 }
 
@@ -1921,12 +2001,10 @@ function Fill-TreeSource {
             }
             [void]$treeSrc.Nodes.Add($gNode)
         }
-        # 默认勾选：整盘节点不勾（体积太大），其余全勾
+        # 默认全不勾。以前是「除了整盘之外全都勾上」，用户一打开就发现自己要的
+        # 和不想要的都被选上了，得一个个去取消。现在一律留空，由用户自己点。
         foreach ($g in $treeSrc.Nodes) {
-            foreach ($c in $g.Nodes) {
-                if ($c.Tag['Kind'] -eq 'DiskRoot') { $c.Checked = $false }
-                else { $c.Checked = $true }
-            }
+            foreach ($c in $g.Nodes) { $c.Checked = $false }
         }
     } finally {
         $script:TreeGuard = $guard
@@ -2253,9 +2331,11 @@ function Start-Transfer {
         $st.Counters["b$i"] = [long]0
         $st.Counters["d$i"] = [long]0
         $st.Counters["f$i"] = [long]0
+        $st.Counters["n$i"] = [long]0
     }
     $st.Errors = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
-    $st.Phase = 'wait'; $st.SourceFiles = [long]0; $st.PlannedBytes = [long]0
+    $st.Phase = 'wait'; $st.SourceFiles = [long]0; $st.SourceBytes = [long]0
+    $st.PlannedBytes = [long]0
     $st.PlannedCount = 0; $st.Skipped = 0; $st.FeedDone = $false; $st.FeedError = ''
 
     Remove-Item -LiteralPath $script:TempSys -Recurse -Force -ErrorAction SilentlyContinue
@@ -2275,6 +2355,7 @@ function Start-Transfer {
         [void]$wps.AddArgument($code)
         [void]$wps.AddArgument($w)
         [void]$wps.AddArgument([Math]::Max(16, $conc * 2))
+        [void]$wps.AddArgument([bool]$chkNoOv.Checked)
         try { $h = $wps.BeginInvoke() } catch { continue }
         $script:DownWorkers += @{ Ps = $wps; Handle = $h }
     }
@@ -2498,11 +2579,19 @@ $timer.Add_Tick({
 
         if (-not $st.PrepDone) {
             $lbSrcStatus.Text = '正在统计要传输的文件…'
+            $prgSrc.Value = 0
         } else {
             $line = ("已就绪：{0} 个文件，共 {1}；已发送 {2} 个文件、{3}" -f
                 $st.FileCount, (FS $st.TotalBytes), $srvServed, (FS $srvBytes))
             if ($rateTxt) { $line += "　当前速度 $rateTxt" }
             $lbSrcStatus.Text = $line
+            # 进度按「已发出的字节 / 清单总字节」算，和新机那边同一个口径，
+            # 两台机器上看到的百分比是一样的。
+            $pctS = 0
+            if ($st.TotalBytes -gt 0) { $pctS = [int](1000.0 * ($srvBytes / $st.TotalBytes)) }
+            if ($pctS -gt 1000) { $pctS = 1000 }
+            if ($pctS -lt 0) { $pctS = 0 }
+            $prgSrc.Value = $pctS
         }
         if ($script:PrepHandle -and $script:PrepPs -and $script:PrepHandle.IsCompleted) {
             try { $script:PrepPs.EndInvoke($script:PrepHandle) } catch { }
@@ -2531,7 +2620,13 @@ $timer.Add_Tick({
         $cs = Get-CounterSums $script:Concurrency
         $sumB = [long]$cs.Bytes; $sumD = [long]$cs.Done; $sumF = [long]$cs.Failed
         $st.Bytes = $sumB; $st.Done = $sumD; $st.Failed = $sumF
-        $tot = [long]$st.PlannedBytes
+        # 分母用「旧机声明的总量」，不是「已排入的量」。
+        # PlannedBytes 是边读清单边累加的，清单读到哪就涨到哪，所以传输刚开始时
+        # 它只有几 GB，和旧机窗口上那个 37.40 GB 对不上，看着像是漏了文件。
+        # 旧机 /api/status 一上来就给全量总数，两边用同一个数才不会打架。
+        # 真出现排不进去的情况（找不到落点的文件），下面会单独报出来。
+        $tot = [long]$st.SourceBytes
+        if ($tot -le 0) { $tot = [long]$st.PlannedBytes }
         $script:DownTotal = $tot
         $script:DownCount = [int]$st.PlannedCount
         $pct = if ($tot -gt 0) { [int](1000.0 * ($sumB / $tot)) } else { 0 }
@@ -2855,6 +2950,17 @@ function Remove-OwnLeftovers {
 
 $form.Add_FormClosing({
     param($sender, $e)
+    # 正在传的时候直接关窗口，等于把传到一半的文件丢在那儿。先问一句。
+    $busy = $false
+    try { if ($script:State -and -not $script:State.Stop -and @($script:DownWorkers).Count -gt 0) { $busy = $true } } catch { }
+    if ($busy) {
+        $r = [System.Windows.Forms.MessageBox]::Show(
+            "正在传输中，现在关闭会中断传输。`n`n已传完的文件会保留，下次点「开始迁移」会从断点接着传，不会重头再来、也不会损坏已经传好的文件。`n`n确定要关闭吗？",
+            $script:AppName, [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+        if ($r -ne [System.Windows.Forms.DialogResult]::Yes) { $e.Cancel = $true; return }
+        try { $script:State.Stop = $true } catch { }
+    }
     try { $timer.Stop() } catch { }
     Remove-OwnLeftovers
 })

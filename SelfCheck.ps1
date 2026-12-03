@@ -505,6 +505,99 @@ if ($text -match 'if\s*\(\$outs\)\s*\{\s*try\s*\{\s*\$outs\.Dispose') {
     Bad 'the destination FileStream is not closed on error - the file stays locked'
 }
 
+# Downloads must land in "<name>.part" and only be renamed once the length is
+# right. Writing straight into the real name leaves a half-length file that looks
+# complete: that is how an interrupted transfer produced a corrupt qdrant.exe,
+# and how "resume" ended up trusting a file it should not have.
+# Note the check runs on the extracted $DownCode block, not the whole script -
+# the comment above it mentions the old behaviour on purpose.
+$dm2 = [regex]::Match($text, '\$DownCode\s*=\s*@''([\s\S]*?)''@')
+if ($dm2.Success) {
+    $dc2 = $dm2.Groups[1].Value
+    if ($dc2 -match '\$part\s*=\s*"\$dest\.part"') {
+        Ok 'an interrupted download leaves its bytes in .part, not in the real file name'
+    } else {
+        Bad 'downloads write straight into the destination name - an interrupted one leaves a corrupt file'
+    }
+    if ($dc2 -match '\[System\.IO\.File\]::Move\(\s*\[string\]\$part') {
+        Ok 'the .part file is moved into place (atomic) once it is complete'
+    } else {
+        Bad 'the finished .part is not moved into place - the destination may be left inconsistent'
+    }
+    if ($dc2 -match '\$have\s*=\s*\(\[System\.IO\.FileInfo\]::new\(\[string\]\$part\)\)\.Length') {
+        Ok 'resume continues from the .part length rather than from scratch'
+    } else {
+        Bad 'resume does not look at the .part length - it would restart the file'
+    }
+    if ($dc2 -match '\$NoOverwrite') {
+        Ok 'the no-overwrite option reaches the download worker'
+    } else {
+        Bad 'the no-overwrite checkbox is not honoured by the download path'
+    }
+    if ($dc2 -match '\$nKey' -and $dc2 -match '\$net\s*\+=') {
+        Ok 'wire bytes are counted separately, so resume can be proven not to re-download'
+    } else {
+        Bad 'no separate wire-byte counter - cannot show that finished files are not re-downloaded'
+    }
+} else {
+    Bad 'could not find $DownCode to check the resume guards'
+}
+# A file already present and complete must be skipped outright, not re-fetched.
+if ($dm2.Success -and $dm2.Groups[1].Value -match 'doneHere') {
+    Ok 'a file that is already complete is skipped instead of re-downloaded'
+} else {
+    Bad 'a complete file would be downloaded again on every run'
+}
+
+# The old PC now shows the same progress bar as the new PC, driven by the bytes
+# it has served against the manifest total.
+if ($text -match '\$prgSrc' -and $text -match '\$srvBytes\s*/\s*\$st\.TotalBytes') {
+    Ok 'the old PC shows a progress bar fed by served-bytes / total'
+} else {
+    Bad 'the old PC has no progress bar - only one side shows progress'
+}
+# Both sides must use the same denominator. PlannedBytes is accumulated while the
+# listing is still being read, so it climbs from 0 to the full size; showing it
+# against the old PC''s "37.40 GB" made the two windows look like they disagreed.
+if ($text -match '\$tot\s*=\s*\[long\]\$st\.SourceBytes') {
+    Ok 'the new PC bases its total on the old PC''s declared size, matching both windows'
+} else {
+    Bad 'the new PC still uses its own running total as the denominator'
+}
+# Closing the window mid-transfer must warn instead of silently abandoning it.
+$fc2 = [regex]::Match($text, '\$form\.Add_FormClosing\(\{([\s\S]*?)\n\}\)')
+if ($fc2.Success -and $fc2.Groups[1].Value -match 'MessageBox' -and $fc2.Groups[1].Value -match 'DownWorkers') {
+    Ok 'closing the window during a transfer asks before interrupting it'
+} else {
+    Bad 'the window closes during a transfer with no warning'
+}
+# The tree must start with nothing selected.
+if ($text -match '默认全不勾' -and $text -match '\$c\.Checked\s*=\s*\$false') {
+    Ok 'the source tree starts with every item unchecked'
+} else {
+    Bad 'the source tree still pre-selects items the user did not choose'
+}
+# Update-NodeState works out what a parent should LOOK like from its children.
+# Assigning $node.Checked fires AfterCheck, whose whole job is to cascade that
+# state down the subtree - so an unguarded write here undid the user's selection:
+# a folder with 2 of 5 items ticked got set to $false, AfterCheck cleared the
+# other 3, and the selection vanished on its own. The refresh timer calls this
+# when the size scan lands, which is why it looked random.
+$uns = [regex]::Match($text, 'function\s+Update-NodeState\(\$node\)\s*\{([\s\S]*?)\n\}')
+if ($uns.Success -and $uns.Groups[1].Value -match 'TreeGuard\s*=\s*\$true') {
+    Ok 'Update-NodeState cannot fire AfterCheck, so the user''s tree selection survives the refresh'
+} else {
+    Bad 'Update-NodeState assigns Checked unguarded - a partial selection wipes itself'
+}
+# An unsigned self-extracting exe with no version metadata is what the AV
+# heuristics flag; the launcher must carry a real product identity.
+$bi = Get-Content -Raw (Join-Path $PSScriptRoot 'Build-EXE.ps1') -ErrorAction SilentlyContinue
+if ($bi -and $bi -match 'AssemblyTitle' -and $bi -match 'AssemblyVersion') {
+    Ok 'the built exe carries product/version metadata (looks like a real program, not a bare payload)'
+} else {
+    Bad 'the exe has no version metadata - that is the shape AV heuristics flag'
+}
+
 # workers are tracked in lists that the cleanup path walks
 if ($text -match '\$script:SrvWorkers' -and $text -match '\$script:DownWorkers') {
     Ok 'server and download workers are tracked for cleanup'
