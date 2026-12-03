@@ -58,6 +58,36 @@ function Bad([string]$m)  { Write-Host ("  [FAIL] " + $m) -ForegroundColor Red; 
 function Info([string]$m) { Write-Host ("         " + $m) -ForegroundColor DarkGray }
 function Step([string]$m) { Write-Host ""; Write-Host ("--- " + $m) -ForegroundColor Cyan }
 
+# Remove a tree that may contain paths past MAX_PATH. PowerShell's own
+# Remove-Item -Recurse walks through the provider and stops at 260 characters,
+# leaving the deep part of the tree behind, so the directories could never be
+# cleaned up (and a leftover fixture would skew the next run's file count).
+function Remove-Tree([string]$path) {
+    if ([string]::IsNullOrEmpty($path)) { return }
+    $p = [FastFS]::P($path)
+    if (-not [System.IO.Directory]::Exists($p)) { return }
+    # Delete every file first (deepest path included), then the directories
+    # bottom-up - both through the prefix.
+    $dirs = New-Object 'System.Collections.Generic.List[string]'
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($p)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        $dirs.Add($cur)
+        try {
+            foreach ($f in [System.IO.Directory]::EnumerateFiles($cur)) {
+                try { [System.IO.File]::Delete($f) } catch { }
+            }
+        } catch { }
+        try {
+            foreach ($d in [System.IO.Directory]::EnumerateDirectories($cur)) { $stack.Push($d) }
+        } catch { }
+    }
+    for ($i = $dirs.Count - 1; $i -ge 0; $i--) {
+        try { [System.IO.Directory]::Delete($dirs[$i], $false) } catch { }
+    }
+}
+
 Write-Host ''
 Write-Host '============================================================' -ForegroundColor White
 Write-Host '  PC Migrate - transfer engine test (single machine)' -ForegroundColor White
@@ -177,13 +207,56 @@ foreach ($name in $blocks.Keys) {
 }
 Info ("extracted blocks written to: " + $dumpDir)
 
+# Compile the real FastFS helper too. The test needs it for two reasons: to build
+# a fixture whose path is longer than MAX_PATH (plain PowerShell cannot), and to
+# check that the prefix helpers behave. Compiling the extracted source - not a
+# copy - means a mistake in the helper shows up here.
+$mfs = [regex]::Match($text, 'Add-Type -Language CSharp -ErrorAction Stop -TypeDefinition @''([\s\S]*?)''@')
+if (-not $mfs.Success) { Bad 'could not extract the FastFS C# source'; exit 1 }
+try {
+    Add-Type -Language CSharp -ErrorAction Stop -TypeDefinition $mfs.Groups[1].Value
+    Ok 'the real FastFS helper compiles'
+} catch {
+    Show-DeepError $_.Exception 'compiling FastFS'
+    Bad 'the embedded FastFS helper does not compile'
+    exit 1
+}
+if (-not ([System.Management.Automation.PSTypeName]'FastFS').Type) { Bad 'FastFS did not register'; exit 1 }
+
+# The prefix helpers must leave short and relative paths alone and must not
+# double-prefix; getting this wrong would break every ordinary file.
+$pfxCases = @(
+    @{ In = 'C:\short.txt';           Want = '\\?\C:\short.txt' }
+    @{ In = '\\srv\share\x';          Want = '\\?\UNC\srv\share\x' }
+    @{ In = '\\?\C:\already';         Want = '\\?\C:\already' }
+    @{ In = 'relative\y';             Want = 'relative\y' }
+)
+$pfxBad = 0
+foreach ($c in $pfxCases) {
+    if ([FastFS]::P($c.In) -ne $c.Want) { $pfxBad++; Bad ("P({0}) gave {1}, wanted {2}" -f $c.In, [FastFS]::P($c.In), $c.Want) }
+}
+if ([FastFS]::UnP('\\?\C:\a\b') -ne 'C:\a\b') { $pfxBad++; Bad 'UnP did not strip the prefix' }
+if ([FastFS]::UnP('C:\plain') -ne 'C:\plain') { $pfxBad++; Bad 'UnP mangled a plain path' }
+if ($pfxBad -eq 0) { Ok 'the \\?\ prefix helpers handle local, UNC, prefixed and relative paths' }
+
+# The C# walking code must not leak prefixed names back to the caller: the
+# listing's relative paths are cut using the plain source length, so a 4-char
+# prefix in the name would corrupt every rel path under it.
+if ($mfs.Groups[1].Value -match 'UnP\(f\.FullName\)') {
+    Ok 'the FastFS listing strips the prefix before returning names'
+} else {
+    Bad 'FastFS returns \\?-prefixed names - every rel path under them would be wrong'
+}
+
 # ------------------------------------------------------------------
 # 2. build a source tree
 # ------------------------------------------------------------------
 Step 'Step 2 / build a test source tree'
 
-    $srcRoot = Join-Path $env:TEMP ('PCMigTest-src-' + $PID)
+$srcRoot = Join-Path $env:TEMP ('PCMigTest-src-' + $PID)
 $dstRoot = Join-Path $env:TEMP ('PCMigTest-dst-' + $PID)
+# FastFS is not compiled yet at this point, so clean the plain way first; the
+# deep-tree-safe cleanup is used at the end of the run.
 Remove-Item -LiteralPath $srcRoot, $dstRoot -Recurse -Force -ErrorAction SilentlyContinue
 [void](New-Item -ItemType Directory -Force -Path $srcRoot, $dstRoot)
 
@@ -219,7 +292,27 @@ for ($i = 0; $i -lt 400; $i++) {
         -Value ("small payload " + $i) -Encoding UTF8
 }
 
-$srcCount = @(Get-ChildItem -LiteralPath $srcRoot -Recurse -File).Count
+# A file whose path is longer than MAX_PATH (260). This is the shape that broke a
+# real migration: 528 failures, every one of them under
+# node_modules\.pnpm\...\<pkg>\node_modules\...\ , source path 269 chars and
+# destination 271. Without the \\?\ handling the directory cannot even be created.
+# Build it through the same helper the program uses, so this test proves the
+# helper works and not just that PowerShell can do it some other way.
+$deepChain = 'node_modules\.pnpm\@langchain+community@1.1.29_cfe080a1aedc78e6ca469a5e83c05e98\node_modules\@langchain\community\dist\node_modules\.pnpm\@smithy_types@4.13.1\node_modules\@smithy\types\dist-types\identity'
+$deepRoot  = Join-Path $srcRoot $deepChain
+[void][System.IO.Directory]::CreateDirectory([FastFS]::P($deepRoot))
+$deepFile  = Join-Path $deepRoot 'awsCredentialIdentity.d.cts.map'
+$deepBytes = New-Object byte[] 4321
+[System.IO.File]::WriteAllBytes([FastFS]::P($deepFile), $deepBytes)
+Info ("deep file path: {0} chars (MAX_PATH is 260)" -f $deepFile.Length)
+if ($deepFile.Length -lt 260) { Bad 'the long-path fixture is not actually over MAX_PATH' }
+
+# Count with FastFS, not Get-ChildItem: PowerShell 5.1's own provider also stops
+# at MAX_PATH, so it would undercount the very fixture we just added and the
+# listing comparison later would look wrong for the wrong reason.
+$entries0 = $null
+$null = [FastFS]::ListFiles($srcRoot, [ref]$entries0)
+$srcCount = @($entries0).Count
 Ok ("source tree: {0} files at {1}" -f $srcCount, $srcRoot)
 
 # ------------------------------------------------------------------
@@ -492,8 +585,11 @@ function Start-Download {
     return $true
 }
 function Get-Hash([string]$p) {
-    if (-not (Test-Path -LiteralPath $p)) { return '<missing>' }
-    return (Get-FileHash -LiteralPath $p -Algorithm MD5).Hash
+    # Prefix first: Get-FileHash runs through PowerShell's provider, which stops
+    # at MAX_PATH like everything else, and would report a long file as missing.
+    $q = [FastFS]::P($p)
+    if (-not [System.IO.File]::Exists($q)) { return '<missing>' }
+    return (Get-FileHash -LiteralPath $q -Algorithm MD5).Hash
 }
 
 if (-not (Start-Download $jobs -ViaFeed)) { Bad 'downloader failed to start'; exit 1 }
@@ -544,6 +640,20 @@ for ($i = 0; $i -lt 400; $i++) {
 if ($manyBad -eq 0) { Ok 'all 400 batched files are byte-identical' }
 else { Bad ("{0} of 400 batched files differ" -f $manyBad) }
 
+# The file past MAX_PATH must survive the whole trip. This is the case that
+# actually failed in the field (HTTP 500 from the old PC, then a write failure on
+# the new one), so it is checked explicitly rather than being folded in above.
+$deepRel  = $deepChain + '\awsCredentialIdentity.d.cts.map'
+$deepSrcH = Get-Hash $deepFile
+$deepDstH = Get-Hash (Join-Path (Join-Path $dstRoot $deepChain) 'awsCredentialIdentity.d.cts.map')
+if ($deepDstH -eq '<missing>') {
+    Bad 'the past-MAX_PATH file never arrived'
+} elseif ($deepSrcH -eq $deepDstH) {
+    Ok ("the past-MAX_PATH file transferred intact ({0} chars of path)" -f $deepFile.Length)
+} else {
+    Bad 'the past-MAX_PATH file arrived corrupt'
+}
+
 # ------------------------------------------------------------------
 # 8. resume
 # ------------------------------------------------------------------
@@ -591,8 +701,13 @@ foreach ($wk in $srvWorkers) {
     try { $wk.Ps.Dispose() } catch { }
 }
 try { & netsh http delete urlacl url="http://+:$port/" 2>$null | Out-Null } catch { }
-Remove-Item -LiteralPath $srcRoot, $dstRoot -Recurse -Force -ErrorAction SilentlyContinue
-Ok 'test folders removed, port released'
+Remove-Tree $srcRoot
+Remove-Tree $dstRoot
+$left = @()
+if ([System.IO.Directory]::Exists([FastFS]::P($srcRoot))) { $left += $srcRoot }
+if ([System.IO.Directory]::Exists([FastFS]::P($dstRoot))) { $left += $dstRoot }
+if ($left.Count -eq 0) { Ok 'test folders removed (including the past-MAX_PATH depth), port released' }
+else { Bad ("test folders could not be removed: " + ($left -join ', ')) }
 
 Write-Host ''
 Write-Host '============================================================' -ForegroundColor White

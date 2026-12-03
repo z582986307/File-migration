@@ -514,17 +514,17 @@ if ($text -match 'if\s*\(\$outs\)\s*\{\s*try\s*\{\s*\$outs\.Dispose') {
 $dm2 = [regex]::Match($text, '\$DownCode\s*=\s*@''([\s\S]*?)''@')
 if ($dm2.Success) {
     $dc2 = $dm2.Groups[1].Value
-    if ($dc2 -match '\$part\s*=\s*"\$dest\.part"') {
+    if ($dc2 -match '\$partP\s*=\s*"\$destP\.part"') {
         Ok 'an interrupted download leaves its bytes in .part, not in the real file name'
     } else {
         Bad 'downloads write straight into the destination name - an interrupted one leaves a corrupt file'
     }
-    if ($dc2 -match '\[System\.IO\.File\]::Move\(\s*\[string\]\$part') {
+    if ($dc2 -match '\[System\.IO\.File\]::Move\(\s*\$partP\s*,\s*\$destP\s*\)') {
         Ok 'the .part file is moved into place (atomic) once it is complete'
     } else {
         Bad 'the finished .part is not moved into place - the destination may be left inconsistent'
     }
-    if ($dc2 -match '\$have\s*=\s*\(\[System\.IO\.FileInfo\]::new\(\[string\]\$part\)\)\.Length') {
+    if ($dc2 -match '\$have\s*=\s*\$pfi\.Length' -or $dc2 -match '\$have\s*=\s*\(\[System\.IO\.FileInfo\]::new\(\$partP\)\)\.Length') {
         Ok 'resume continues from the .part length rather than from scratch'
     } else {
         Bad 'resume does not look at the .part length - it would restart the file'
@@ -539,8 +539,47 @@ if ($dm2.Success) {
     } else {
         Bad 'no separate wire-byte counter - cannot show that finished files are not re-downloaded'
     }
+    # Windows caps a path at 260 characters. A real migration hit 528 failures,
+    # all under node_modules\.pnpm\... : the source path was 269 characters and the
+    # destination 271. Without the \\?\ prefix, creating the directory, writing the
+    # file, reading it back and moving it into place all fail with no useful message.
+    if ($dc2 -match '\[FastFS\]::P\(' -and $dc2 -match '\$destP') {
+        Ok 'the downloader prefixes long destination paths so past-MAX_PATH files can be written'
+    } else {
+        Bad 'the downloader does not handle long paths - deep node_modules files fail'
+    }
+    # File.Replace takes the backup path as its third argument, and PowerShell binds
+    # $null there as "" - which it rejects with "路径的形式不合法". Measured on a
+    # plain short path with no prefix involved, so it was never a long-path issue.
+    # A real backup path works; the Copy fallback then never has to run.
+    if ($dc2 -match '\[System\.IO\.File\]::Replace\([^)]*\$null\)') {
+        Bad 'File.Replace is given $null for the backup path - PowerShell binds that to "" and it throws'
+    } else {
+        Ok 'File.Replace gets a real backup path (passing $null throws "路径的形式不合法")'
+    }
 } else {
     Bad 'could not find $DownCode to check the resume guards'
+}
+# Both ends need the prefix: the old PC cannot even open a 269-character source.
+$sm2 = [regex]::Match($text, '\$ServerCode\s*=\s*@''([\s\S]*?)''@')
+if ($sm2.Success -and $sm2.Groups[1].Value -match '\[FastFS\]::P\(') {
+    Ok 'the old PC prefixes long source paths when serving a file'
+} else {
+    Bad 'the old PC cannot serve files whose path exceeds MAX_PATH - the client sees HTTP 500'
+}
+# The listing builder must walk with the prefix too, or those files never make it
+# into the manifest at all (the 528 that failed did appear, so enumeration there
+# happened to work - but a deeper tree would silently lose them).
+if ($text -match 'stack\.Push\(rootP\)' -and $text -match 'UnP\(f\.FullName\)') {
+    Ok 'the listing walk uses the prefix and stores plain relative names'
+} else {
+    Bad 'the listing walk cannot see past-MAX_PATH files, or stores prefixed names that break rel paths'
+}
+# DirSize drives the "size" column; without the prefix a deep tree reports 0.
+if ($text -match 'FileSystemInfo\[\]\s+probe' -or $text -match 'stack\.Push\(P\(path\)\)') {
+    Ok 'the size scanner and subdirectory lister also use the prefix'
+} else {
+    Bad 'the size scanner skips deep directories, so their size reads as 0'
 }
 # A file already present and complete must be skipped outright, not re-fetched.
 if ($dm2.Success -and $dm2.Groups[1].Value -match 'doneHere') {

@@ -126,6 +126,40 @@ using System.Diagnostics;
 
 public static class FastFS
 {
+    // Windows 经典路径上限是 260 个字符。node_modules\.pnpm\... 这类目录一层层
+    // 套下来很容易超过，一旦超过，不管是枚举、读取还是写入都直接抛异常——
+    // 实测过一个真实例子：旧机源路径 269 字符、新机目标 271 字符，
+    // 旧机读取时 DirectoryNotFoundException（服务端回 500），新机写入时同样失败，
+    // 最后表现成「528 个文件失败」。
+    //
+    // 解法是给绝对路径加 \\?\ 前缀：它让 Win32 不再解析路径（不做 "." ".." "/"
+    // 归一化、也不套 MAX_PATH），所以能操作任意长的路径。前提是传进去的路径已经
+    // 是完整限定的、且用反斜杠——我们这里正好都是。
+    //
+    // 试过先翻 AppContext 的 Switch.System.IO.UseLegacyPathHandling / BlockLongPaths：
+    // 开关确实翻成功了（读回来是 false），但文件照样创建失败，所以没用。
+    // 只有显式加前缀这条路走得通。
+    //
+    // 只对「本地绝对路径」加；相对路径、已经是前缀的、UNC 的各自处理。
+    public static string P(string path)
+    {
+        if (string.IsNullOrEmpty(path)) { return path; }
+        if (path.StartsWith(@"\\?\")) { return path; }
+        if (path.StartsWith(@"\\")) { return @"\\?\UNC\" + path.Substring(2); }
+        if (path.Length > 2 && path[1] == ':' && path[2] == '\\') { return @"\\?\" + path; }
+        return path;
+    }
+
+    // 去掉前缀，还原成普通路径。枚举出来的名字带前缀，但清单里的相对路径
+    // 要按「普通路径」的长度去截，不然算出来的 rel 是错的。
+    public static string UnP(string path)
+    {
+        if (string.IsNullOrEmpty(path)) { return path; }
+        if (path.StartsWith(@"\\?\UNC\")) { return @"\\" + path.Substring(8); }
+        if (path.StartsWith(@"\\?\")) { return path.Substring(4); }
+        return path;
+    }
+
     // 递归求目录总大小。budgetMs > 0 时超时就返回已统计的部分，
     // 避免在超大目录上无限期卡住。
     public static long DirSize(string path, int budgetMs)
@@ -133,7 +167,7 @@ public static class FastFS
         if (string.IsNullOrEmpty(path)) { return 0; }
         long total = 0;
         Stack<string> stack = new Stack<string>();
-        stack.Push(path);
+        stack.Push(P(path));
         Stopwatch sw = Stopwatch.StartNew();
         while (stack.Count > 0)
         {
@@ -165,7 +199,7 @@ public static class FastFS
         List<string> list = new List<string>();
         try
         {
-            foreach (DirectoryInfo d in new DirectoryInfo(path).EnumerateDirectories())
+            foreach (DirectoryInfo d in new DirectoryInfo(P(path)).EnumerateDirectories())
             {
                 try { if ((d.Attributes & FileAttributes.ReparsePoint) != 0) { continue; } }
                 catch { continue; }
@@ -191,7 +225,7 @@ public static class FastFS
     {
         try
         {
-            foreach (DirectoryInfo d in new DirectoryInfo(path).EnumerateDirectories())
+            foreach (DirectoryInfo d in new DirectoryInfo(P(path)).EnumerateDirectories())
             {
                 try { if ((d.Attributes & FileAttributes.ReparsePoint) != 0) { continue; } }
                 catch { continue; }
@@ -205,19 +239,22 @@ public static class FastFS
 
     // 递归列出目录下所有文件，返回 "长度\t完整路径" 形式的字符串。
     // 迁移前整理清单时用这个，比在 PowerShell 里遍历快一个数量级。
+    // 路径一律带 \\?\ 前缀，否则超过 260 字符的那一层会被静默跳过（枚举时
+    // new DirectoryInfo 抛异常被 catch 掉，那一整棵子树就没了）。
     public static long ListFiles(string root, out string[] entries)
     {
         // entries 兼作「成功与否」的标志：读不到根目录时置 null，调用方据此
         // 报错而不是当成空文件夹。返回值一直是「文件字节合计」，不兼职。
         entries = null;
         if (string.IsNullOrEmpty(root)) { return 0; }
+        string rootP = P(root);
 
         // 根目录必须存在而且能读。
         // 以前不管什么情况都返回一个空数组，调用方就分不清「这个文件夹是空的」
         // 和「这个路径根本读不到」——用户勾了两个文件夹、对象那边只收到一个的
         // 数据时，界面上一个字都不提，只能靠猜。现在这两种情况能分开了。
         DirectoryInfo rootDi;
-        try { rootDi = new DirectoryInfo(root); } catch { return 0; }
+        try { rootDi = new DirectoryInfo(rootP); } catch { return 0; }
         if (!rootDi.Exists) { return 0; }
         // 存在还不够：权限不足时 EnumerateFileSystemInfos 才抛异常，
         // 那时候会返回空列表，又变成「看起来是个空文件夹」。
@@ -233,7 +270,7 @@ public static class FastFS
         List<string> list = new List<string>();
         long total = 0;
         Stack<string> stack = new Stack<string>();
-        stack.Push(root);
+        stack.Push(rootP);
         while (stack.Count > 0)
         {
             string cur = stack.Pop();
@@ -248,7 +285,10 @@ public static class FastFS
                     {
                         if ((f.Attributes & FileAttributes.ReparsePoint) != 0) { continue; }
                         long len = f.Length;
-                        list.Add(len.ToString() + "\t" + f.FullName);
+                        // 这里的名字带 \\?\ 前缀，清单里必须存普通路径：
+                        // 调用方按 srcBase.Length 去截相对路径，多出 4 个字符
+                        // 就会把 rel 算错。所以出去之前先摘掉前缀。
+                        list.Add(len.ToString() + "\t" + UnP(f.FullName));
                         total += len;
                     }
                     catch { }
@@ -1088,7 +1128,11 @@ while (-not $State.Stop) {
             else {
                 $fs = $null
                 try {
-                    $fs = [System.IO.FileStream]::new([string]$src, [System.IO.FileMode]::Open,
+                    # 加 \\?\ 前缀。node_modules 那种深层目录很容易超过 260 字符，
+                    # 实测过 269 字符的源路径：不加前缀这里抛
+                    # DirectoryNotFoundException，上层 catch 回给新机一个 500，
+                    # 界面上就是「528 个文件失败」。
+                    $fs = [System.IO.FileStream]::new([FastFS]::P([string]$src), [System.IO.FileMode]::Open,
                             [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
                     $len   = $fs.Length
                     $start = [long]0
@@ -1186,9 +1230,15 @@ while (-not $State.Stop) {
     $dest = [string]$j['Dest']
     $size = [long]$j['Size']
     $idx  = [int]$j['Idx']
-    $dir  = Split-Path -Parent $dest
+    # 目标路径可能超过 260 字符（node_modules 那种深层目录），所以下面所有跟
+    # 文件系统打交道的地方都走 [FastFS]::P() 加上 \\?\ 前缀。不加的话，实测
+    # 271 字符的目标路径会在建目录和建文件时双双失败，那 528 个文件就是这么丢的。
+    # 注意：$dest 本身保持普通写法，因为它是「给人看的路径」、也是 rel 计算基准。
+    $destP = [FastFS]::P($dest)
+    $dir   = Split-Path -Parent $dest
     try {
-        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        $dirP = [FastFS]::P($dir)
+        if (-not [System.IO.Directory]::Exists($dirP)) { [void][System.IO.Directory]::CreateDirectory($dirP) }
     } catch { }
 
     $ok   = $false
@@ -1199,16 +1249,15 @@ while (-not $State.Stop) {
     # 目标目录下先写 xxx.part，传完再改名成正式名字。
     # 好处：断在中途时，正式文件名下永远是一个完整可用的文件，不会留下一个
     # 长度不对、内容缺半截的假文件；下次续传也从 .part 接着写，不碰正式文件。
-    $part = "$dest.part"
+    $partP = "$destP.part"
     while (-not $ok -and $tryN -lt 3 -and -not $State.Stop) {
         $tryN++
         $have = [long]0
         # 正式文件已经存在且大小对：说明上次已经传完了，直接跳过（不重复传）。
         $doneHere = $false
         try {
-            if (Test-Path -LiteralPath $dest) {
-                if (([System.IO.FileInfo]::new([string]$dest)).Length -eq $size -and $size -gt 0) { $doneHere = $true }
-            }
+            $fi = [System.IO.FileInfo]::new($destP)
+            if ($fi.Exists -and $fi.Length -eq $size -and $size -gt 0) { $doneHere = $true }
         } catch { }
         if ($doneHere) {
             $bytes += ($size - $counted); $counted = $size
@@ -1219,7 +1268,7 @@ while (-not $State.Stop) {
         # （哪怕大小和旧机不一样），就原样留着，不传也不改。
         if ($NoOverwrite) {
             $exists = $false
-            try { $exists = Test-Path -LiteralPath $dest } catch { }
+            try { $exists = [System.IO.File]::Exists($destP) } catch { }
             if ($exists) {
                 $bytes += ($size - $counted); $counted = $size
                 $State.Counters[$bKey] = $bytes
@@ -1227,7 +1276,10 @@ while (-not $State.Stop) {
             }
         }
         # 没传完的临时文件就是断点，从它的长度接着传。
-        try { if (Test-Path -LiteralPath $part) { $have = ([System.IO.FileInfo]::new([string]$part)).Length } } catch { }
+        try {
+            $pfi = [System.IO.FileInfo]::new($partP)
+            if ($pfi.Exists) { $have = $pfi.Length }
+        } catch { }
         if ($have -gt $size) { $have = [long]0 }    # 异常残片，宁可重来
         if ($have -gt $counted) { $bytes += ($have - $counted); $counted = $have; $State.Counters[$bKey] = $bytes }
         try {
@@ -1253,7 +1305,7 @@ while (-not $State.Stop) {
                 $rs  = $rq.GetResponse()
                 $in  = $rs.GetResponseStream()
                 $mode = if ($have -gt 0 -and $have -lt $size) { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }
-                $outs = [System.IO.FileStream]::new([string]$part, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                $outs = [System.IO.FileStream]::new($partP, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
                 while ($true) {
                     if ($State.Stop) { break }
                     $r = $in.Read($buf, 0, $buf.Length)
@@ -1274,20 +1326,28 @@ while (-not $State.Stop) {
                 if ($in)   { try { $in.Dispose() }   catch { } }
                 if ($rs)   { try { $rs.Dispose() }   catch { } }
             }
-            $now = ([System.IO.FileInfo]::new([string]$part)).Length
+            $now = ([System.IO.FileInfo]::new($partP)).Length
             if ($now -eq $size) {
-                # 长度正好，落成正式文件。目标已存在时用 File.Replace（NTFS 上是
-                # 原子替换），不存在时用 Move；两条路都不会留下「半截的正式文件」，
-                # 半截的内容始终只在 .part 里。
-                if (Test-Path -LiteralPath $dest) {
+                # 长度正好，落成正式文件。半截的内容始终只在 .part 里，正式文件
+                # 要么是上一版完整的、要么是这一版完整的，不会出现半截的。
+                # 全走 \\?\ 前缀：长路径下不加前缀，Move/Replace 一样会失败，
+                # 那样数据全传完了却在最后一步功亏一篑。
+                if ([System.IO.File]::Exists($destP)) {
+                    # File.Replace 的第三个参数是「备份文件路径」，不能传 $null：
+                    # PowerShell 会把 $null 绑成空字符串，而空字符串不是合法路径，
+                    # 于是 Replace 抛「路径的形式不合法」。以前这里就是传 $null，
+                    # 靠下面 catch 里的 Copy 兜底才没露馅。现在传一个真的备份路径，
+                    # 它是原子的；万一仍失败，再退回 Copy。
+                    $bakP = "$destP.bak"
                     try {
-                        [System.IO.File]::Replace([string]$part, [string]$dest, $null)
+                        [System.IO.File]::Replace($partP, $destP, $bakP)
+                        try { [System.IO.File]::Delete($bakP) } catch { }
                     } catch {
-                        [System.IO.File]::Copy([string]$part, [string]$dest, $true)
-                        Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+                        [System.IO.File]::Copy($partP, $destP, $true)
+                        try { [System.IO.File]::Delete($partP) } catch { }
                     }
                 } else {
-                    [System.IO.File]::Move([string]$part, [string]$dest)
+                    [System.IO.File]::Move($partP, $destP)
                 }
                 $ok = $true
             }
@@ -2953,6 +3013,21 @@ $btnConn.Add_Click({
             $script:SizeFetchPs = $sps2
             $script:SizeFetchHandle = $sps2.BeginInvoke()
         } catch { }
+    } catch [System.Net.WebException] {
+        # 403 只有一个含义：配对码不对。旧机每次点「启动」都会重新随机生成配对码
+        # （见 Start-SourceServer），所以旧机重启过之后，新机上还是旧码就会这样。
+        # 以前这里跟网络连不上共用一句话，用户会被引去检查防火墙，白费功夫。
+        $st = 0
+        try { if ($_.Exception.Response) { $st = [int]$_.Exception.Response.StatusCode } } catch { }
+        if ($st -eq 403) {
+            $lbDstInfo.Text = '配对码不对'
+            Log-Dst '连接失败：配对码不正确。旧机每次启动都会换一个新配对码，照旧机窗口上现在显示的那串 6 位数重新填写。'
+            Note "配对码不对。`n`n旧机每启动一次就会重新生成配对码，请照旧机窗口上现在显示的那 6 位数重新填写，再点「连接」。"
+        } else {
+            $lbDstInfo.Text = '连接失败'
+            Log-Dst "连接失败：$($_.Exception.Message)"
+            Note "连接失败：`n$($_.Exception.Message)`n`n请检查：旧机的服务是否已启动、IP 和端口对不对、两台机是不是同一网段、防火墙有没有放行。"
+        }
     } catch {
         $lbDstInfo.Text = '连接失败'
         Log-Dst "连接失败：$($_.Exception.Message)"
