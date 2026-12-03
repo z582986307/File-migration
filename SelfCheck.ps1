@@ -557,6 +557,56 @@ if ($dm2.Success) {
     } else {
         Ok 'File.Replace gets a real backup path (passing $null throws "路径的形式不合法")'
     }
+    # A file being written to (a log, a VM image) grows between the listing and the
+    # download. Judging completion by the manifest size made every such file fail
+    # three times with "大小不符（158087753 / 154224653）" even though the bytes had
+    # all arrived. The length this response actually carries is the truth.
+    if ($dc2 -match '\$totalLen' -and $dc2 -match 'Content-Range') {
+        Ok 'completion is judged by the length this response carries, not the stale manifest size'
+    } else {
+        Bad 'a file that grew since the listing is reported as a size mismatch and never completes'
+    }
+    # The mirror case: the file shrank, so our .part is longer than the file is now.
+    # The server answers a Range past EOF with 200 + the whole file; appending that
+    # onto the old .part yields "old half + new whole", which can never match.
+    if ($dc2 -match '\$wantRange\s+-and\s+\[int\]\$rs\.StatusCode\s+-ne\s+206') {
+        Ok 'a Range the server answers with 200 instead of 206 restarts the file from zero'
+    } else {
+        Bad 'appending a full 200 response onto an existing .part corrupts a file that shrank'
+    }
+    # Sending a Range only when the .part is shorter than the manifest size was the
+    # other half of the same bug: a .part longer than the manifest (the file grew)
+    # skipped the Range, got a full 200 body and appended it onto the old bytes.
+    # Whether the .part is still inside the file is for the server to decide.
+    if ($dc2 -match '\$wantRange\s*=\s*\(\s*\$have\s+-gt\s+0\s*\)' -or
+        $dc2 -match '\$wantRange\s*=\s*\(\s*\$have\s+-gt\s+0\s+-and\s+\$have\s+-lt\s+\$totalLen\s*\)') {
+        Ok 'a Range is sent whenever the .part holds bytes (not gated on the stale manifest size)'
+    } else {
+        Bad '$wantRange is compared against the stale manifest size - a grown file appends a whole copy'
+    }
+    # The old "discard a .part longer than the manifest size" rule is the same bug
+    # in a different disguise: a partially-fetched grown file looked like debris.
+    if ($dc2 -match '\$have\s*>\s*\$size\s*\)\s*\{\s*\$have\s*=\s*\[long\]0') {
+        Bad 'a .part longer than the manifest size is discarded (bogus stale-manifest assumption)'
+    } else {
+        Ok 'a .part longer than the manifest size is kept (the file may have grown)'
+    }
+    # A bare "(500) 内部服务器错误" tells the user nothing. The server writes a JSON
+    # body with the real exception; read it back and carry it into the log line.
+    # It must be reached through InnerException: PowerShell surfaces a failed .NET
+    # call as MethodInvocationException, whose .Response is null (measured).
+    if ($dc2 -match 'GetResponseStream' -and $dc2 -match '旧机说' -and $dc2 -match 'InnerException') {
+        Ok 'an HTTP error from the old PC carries the server''s own message into the log'
+    } else {
+        Bad 'HTTP errors are reported bare - the user cannot tell why the file failed'
+    }
+    # An empty source file lands as a 0-byte .part. Requiring a positive length to
+    # accept it means an empty file can never finish.
+    if ($dc2 -match '\$now\s+-eq\s+\$totalLen\s+-and\s+\$now\s+-gt\s+0') {
+        Bad 'an empty source file can never complete (completion requires length > 0)'
+    } else {
+        Ok 'empty source files complete (0 bytes is a valid whole file)'
+    }
 } else {
     Bad 'could not find $DownCode to check the resume guards'
 }

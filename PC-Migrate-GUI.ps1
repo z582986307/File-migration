@@ -1280,7 +1280,11 @@ while (-not $State.Stop) {
             $pfi = [System.IO.FileInfo]::new($partP)
             if ($pfi.Exists) { $have = $pfi.Length }
         } catch { }
-        if ($have -gt $size) { $have = [long]0 }    # 异常残片，宁可重来
+        # 这里以前有一句「$have 比清单里的 size 大就当成残片丢掉」。那是错的：
+        # 清单是几分钟前扫的，正在被写入的日志早就长大了，.part 比旧 size 大
+        # 完全正常，丢掉等于白传几十上百 MB。长度合不合法由旧机说了算——
+        # 它的 Range 处理里写着「起点 ≥ 文件当前长度就整份重发（回 200）」，
+        # 下面正好有对应分支把 $have 归零重来。这里的判断是多余的。
         if ($have -gt $counted) { $bytes += ($have - $counted); $counted = $have; $State.Counters[$bKey] = $bytes }
         try {
             $url = "http://$IP`:$Port/api/file?code=$Code&i=$idx"
@@ -1299,12 +1303,55 @@ while (-not $State.Stop) {
             $rq.ReadWriteTimeout = 60000
             # 复用连接：一百多万个文件如果每个都重新建 TCP，光是握手就能耗掉几小时
             $rq.KeepAlive = $true
-            if ($have -gt 0 -and $have -lt $size) { $rq.AddRange($have) }
+            # 只要 .part 里已经有字节就发 Range。**不要**拿它跟清单里的 size 比：
+            # 两者的关系什么都说明不了。
+            #   .part 比 size 短 → 正常续传，旧机回 206；
+            #   .part 比 size 长 → 文件在清单之后长大了，旧机照旧回 206（起点仍
+            #     在文件内）；
+            #   .part 比文件的当前长度还长 → 文件被改短了，旧机回 200 整份重发，
+            #     下面的分支会把 $have 归零重新写。
+            # 三种情况旧机的 Range 处理都能判，客户端自己再判一次只会判错：
+            # 以前写的是 $have -lt $size，于是「.part 比清单长」时干脆不发 Range，
+            # 旧机回 200 又不符合「发过 Range」的复位条件，最后把整份新文件
+            # Append 到旧 .part 后面，落一个永远对不上长度的垃圾文件。
+            $wantRange = ($have -gt 0)
+            if ($wantRange) { $rq.AddRange($have) }
             $rs  = $null; $in = $null; $outs = $null
+            # 本次响应声明的「文件总长度」。200 时等于 Content-Length；
+            # 206 时 Content-Length 只是这一段，真正的总长在 Content-Range 的
+            # 「bytes 起点-终点/总长」里。判断传完没有必须以它为准——
+            # 清单是几分钟前扫的，正在被写入的日志文件早就长大了，
+            # 按清单里的旧 size 判就永远「大小不符」（实测 web.err.log
+            # 从 154 MB 涨到 158 MB，每次都差一截，重试三次就放弃）。
+            $totalLen = [long]-1
             try {
                 $rs  = $rq.GetResponse()
                 $in  = $rs.GetResponseStream()
-                $mode = if ($have -gt 0 -and $have -lt $size) { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }
+
+                # 续传时旧机可能已经把文件改短了（日志被截断、镜像被重建）。
+                # 那时 Range 起点比文件还长，服务端会当成「整份重发」，回 200
+                # 而不是 206。若还按 Append 往 .part 后面接，就会得到
+                # 「旧半截 + 新整份」的垃圾，长度永远对不上。
+                if ($wantRange -and [int]$rs.StatusCode -ne 206) {
+                    $have = [long]0
+                    if ($counted -gt 0) { $bytes -= $counted; $counted = [long]0 }
+                    $State.Counters[$bKey] = $bytes
+                }
+
+                if ([int]$rs.StatusCode -eq 206) {
+                    $cr = $rs.Headers['Content-Range']
+                    if ($cr -and $cr -match '/(\d+)\s*$') { $totalLen = [long]$Matches[1] }
+                }
+                # 206 却没给出可解析的 Content-Range（本程序不会这样，但别的服务端
+                # 有可能）时不能退回 ContentLength：那只是「这一段」的长度，
+                # 拿它当总长就会把一个刚续传完的文件判成没传完。既然我们是
+                # 从 $have 接着要的，总长必然是 $have + 这一段。
+                if ($totalLen -lt 0 -and $have -gt 0 -and [int]$rs.StatusCode -eq 206 -and $rs.ContentLength -ge 0) {
+                    $totalLen = $have + [long]$rs.ContentLength
+                }
+                if ($totalLen -lt 0 -and $rs.ContentLength -ge 0) { $totalLen = [long]$rs.ContentLength }
+
+                $mode = if ($have -gt 0) { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }
                 $outs = [System.IO.FileStream]::new($partP, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
                 while ($true) {
                     if ($State.Stop) { break }
@@ -1327,7 +1374,11 @@ while (-not $State.Stop) {
                 if ($rs)   { try { $rs.Dispose() }   catch { } }
             }
             $now = ([System.IO.FileInfo]::new($partP)).Length
-            if ($now -eq $size) {
+            # 以这次拿到的真实长度为准；服务端没给（本程序不会）才退回清单里的 size。
+            # 注意不能要求 $now -gt 0：源文件本来就是空文件时两边都是 0，那也是一份
+            # 完整的内容，拒绝它就等于永远传不完空文件。
+            if ($totalLen -lt 0) { $totalLen = $size }
+            if ($now -eq $totalLen) {
                 # 长度正好，落成正式文件。半截的内容始终只在 .part 里，正式文件
                 # 要么是上一版完整的、要么是这一版完整的，不会出现半截的。
                 # 全走 \\?\ 前缀：长路径下不加前缀，Move/Replace 一样会失败，
@@ -1351,9 +1402,48 @@ while (-not $State.Stop) {
                 }
                 $ok = $true
             }
-            else { $State.Errors.Add("$rel 只传了 $now / $size 字节，下次接着传") }
+            else {
+                # 报「实际拿到多少 / 这一份本该多长」——以前报的是清单里的 size，
+                # 而清单是几分钟前扫的，正在写的日志文件早就长大了，两个数一对
+                # 不上就让人以为是传输出了问题，其实是文件本身在变。
+                $State.Errors.Add("$rel 只传了 $now / $totalLen 字节，下次接着传")
+            }
         } catch {
-            $State.Errors.Add("$rel 第 $tryN 次失败：$($_.Exception.Message)")
+            # 旧机出错时会回一个 JSON 体：{ ok:false, error:"<真正的例外信息>" }。
+            # 以前这里只取 $_.Exception.Message，那对 HTTP 错误就是干巴巴的
+            # 「远程服务器返回错误: (500) 内部服务器错误」——等于什么都没说。
+            # 用户拿到一屏 500 也没法判断到底是文件被别的程序占着、路径读不到、
+            # 还是权限不够。这里把服务端写的那句话读出来附在后面。
+            #
+            # 注意必须顺着 InnerException 往下找：PowerShell 调 .NET 方法失败时
+            # 抛的是 MethodInvocationException，真正的 WebException（带着
+            # .Response）在它里面。直接读 $_.Exception.Response 实测是 $null，
+            # 整个「旧机说」就是一句废话——这里已经踩过一次，别再退回那样写。
+            $msg = $_.Exception.Message
+            try {
+                $wresp = $null
+                $cursor = $_.Exception
+                for ($ei = 0; $ei -lt 4 -and $cursor -and -not $wresp; $ei++) {
+                    try { $wresp = $cursor.Response } catch { }
+                    if ($wresp) { break }
+                    try { $cursor = $cursor.InnerException } catch { $cursor = $null }
+                }
+                if ($wresp) {
+                    $srb = New-Object System.IO.StreamReader($wresp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+                    $body = $srb.ReadToEnd()
+                    $srb.Dispose()
+                    if ($body) {
+                        $said = $body
+                        try {
+                            $jo = $body | ConvertFrom-Json
+                            if ($jo.error) { $said = [string]$jo.error }
+                        } catch { }
+                        $msg = "$msg —— 旧机说：$said"
+                    }
+                    try { $wresp.Dispose() } catch { }
+                }
+            } catch { }
+            $State.Errors.Add("$rel 第 $tryN 次失败：$msg")
             Start-Sleep -Seconds 2
         }
     }

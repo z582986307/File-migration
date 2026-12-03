@@ -180,3 +180,25 @@ Wi-Fi 名称与密码、用户环境变量、hosts、打印机、计划任务、
   还要注意 **`File.Replace` 的第三个参数不能传 `$null`**：PowerShell 会把它绑成
   空字符串，抛「路径的形式不合法」——这跟长路径无关，短路径也一样，传一个真实的
   备份路径即可（所以以前那句 `Replace(...,$null)` 其实一直在走 `catch` 里的 `Copy`）。
+- **别拿清单里的 `size` 当「这个文件该有多长」**。清单是迁移开始前扫的，正在被
+  写入的文件（日志、虚拟机镜像）几分钟后就长大了。拿旧 `size` 判断「传完没有」，
+  结果就是数据全传到了却报 `大小不符（158087753 / 154224653）` 重试三次放弃
+  （实测 `web.err.log` 涨了 3.8MB，4GB 的 `userdata-qemu.img` 也一样）。
+  2016 年那种「两边一样就是传完」的直觉在这里不成立。正确做法是以「这次响应
+  声明的长度」为准：200 看 `Content-Length`，206 看 `Content-Range` 里
+  `bytes 起点-终点/总长` 的总长那一段。
+  同源的第二个坑：**`.part` 比清单里的 `size` 长 ≠ 残片**。曾经有条规则
+  「`.part` 比 `size` 大就丢掉重来」，于是「文件长大了、已传部分比旧 size 多」
+  的正常情况被当成垃圾，白传几百 MB。该不该重来由旧机判——它的 Range 处理里
+  写着「起点 ≥ 文件当前长度就整份重发（回 200）」，客户端只要看到「发过 Range
+  却回了 200」就把已传字节归零重写即可。
+  第三个相关的坑：**发不发 Range 不能跟清单 `size` 比**。以前的条件是
+  `$have -lt $size`，于是 `.part` 比清单长时干脆不发 Range，旧机回 200，
+  而复位分支又只认「发过 Range」的 200，最后把整份新文件 Append 到旧 `.part`
+  后面，落一个长度永远对不上的垃圾文件。条件改成「`.part` 里有字节就发 Range」。
+  第四个：**`ReadWriteTimeout` 之外，`WebException.Response` 也要顺着
+  `InnerException` 找**。PowerShell 调 .NET 方法失败抛的是
+  `MethodInvocationException`，真正的 `WebException`（带 `.Response`）在
+  `InnerException` 里；直接读 `$_.Exception.Response` 是 `$null`，
+  于是「把旧机回的错误原文附在日志里」这段代码实测一直是空转，用户看到的
+  永远只有干巴巴的 `(500) 内部服务器错误`。
