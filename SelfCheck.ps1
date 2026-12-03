@@ -597,6 +597,51 @@ if ($bi -and $bi -match 'AssemblyTitle' -and $bi -match 'AssemblyVersion') {
 } else {
     Bad 'the exe has no version metadata - that is the shape AV heuristics flag'
 }
+# FastFS::ListFiles used to return an empty array both for "this folder is empty"
+# and for "this path cannot be read at all", so the caller could not tell them
+# apart. A selected folder that no longer exists simply produced no files and no
+# message: the user ticked two folders on the old PC and found one folder's data
+# on the new one, with nothing in either log to explain it.
+if ($text -match 'entries\s*=\s*null;\s*[\r\n\s]*if\s*\(string\.IsNullOrEmpty\(root\)\)') {
+    Ok 'FastFS::ListFiles signals an unreadable root (null) instead of pretending it is empty'
+} else {
+    Bad 'ListFiles cannot distinguish an empty folder from an unreadable one'
+}
+# ...and PrepCode has to act on that, plus report any selection that yielded
+# zero files (missing path, empty directory, or no permission).
+if ($text -match '\$State\.EmptyItems\s*=\s*\$empties' -and $text -match '\$empties\.Add\(') {
+    Ok 'PrepCode records selections that produced no files'
+} else {
+    Bad 'PrepCode still drops zero-file selections silently'
+}
+# The old PC must surface that list to the user, and the new PC must pick it up
+# off /api/status - both ends, or "two folders selected, one arrived" stays a mystery.
+if ($text -match 'empties\s*=\s*@\(\$State\.EmptyItems\)') {
+    Ok '/api/status carries the zero-file selection list to the new PC'
+} else {
+    Bad '/api/status hides which selections produced no files'
+}
+if ($text -match 'EmptyRemote' -and $text -match 'Log-Src \("注意：下面') {
+    Ok 'both windows name the selections that produced no files'
+} else {
+    Bad 'the zero-file selections are never shown to the user'
+}
+# An item whose "is it a file" test was "DirectoryInfo does not exist" turned a
+# deleted folder into a phantom 0-byte file at extra\<alias>\<alias>.
+if ($text -match "Test-Path -LiteralPath \`$src -PathType Leaf") {
+    Ok 'a selection is only treated as a file when it really is one'
+} else {
+    Bad 'a missing folder is still mistaken for a file'
+}
+# Progress denominators: both windows must count against the old PC''s declared
+# totals. PlannedCount/PlannedBytes climb while the listing is still being read,
+# so as denominators they made the header look like it disagreed with itself
+# ("383584 / 403966" and 27.93 GB / 28.64 GB that never settled).
+if ($text -match '\$totN\s*=\s*\[long\]\$st\.SourceFiles') {
+    Ok 'the new PC file-count denominator uses the old PC''s declared count'
+} else {
+    Bad 'the new PC still divides by its own running file count'
+}
 
 # workers are tracked in lists that the cleanup path walks
 if ($text -match '\$script:SrvWorkers' -and $text -match '\$script:DownWorkers') {

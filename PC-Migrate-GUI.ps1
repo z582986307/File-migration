@@ -207,10 +207,33 @@ public static class FastFS
     // 迁移前整理清单时用这个，比在 PowerShell 里遍历快一个数量级。
     public static long ListFiles(string root, out string[] entries)
     {
+        // entries 兼作「成功与否」的标志：读不到根目录时置 null，调用方据此
+        // 报错而不是当成空文件夹。返回值一直是「文件字节合计」，不兼职。
+        entries = null;
+        if (string.IsNullOrEmpty(root)) { return 0; }
+
+        // 根目录必须存在而且能读。
+        // 以前不管什么情况都返回一个空数组，调用方就分不清「这个文件夹是空的」
+        // 和「这个路径根本读不到」——用户勾了两个文件夹、对象那边只收到一个的
+        // 数据时，界面上一个字都不提，只能靠猜。现在这两种情况能分开了。
+        DirectoryInfo rootDi;
+        try { rootDi = new DirectoryInfo(root); } catch { return 0; }
+        if (!rootDi.Exists) { return 0; }
+        // 存在还不够：权限不足时 EnumerateFileSystemInfos 才抛异常，
+        // 那时候会返回空列表，又变成「看起来是个空文件夹」。
+        try
+        {
+            using (IEnumerator<FileSystemInfo> probe = rootDi.EnumerateFileSystemInfos().GetEnumerator())
+            {
+                probe.MoveNext();
+            }
+        }
+        catch { return 0; }
+
         List<string> list = new List<string>();
         long total = 0;
         Stack<string> stack = new Stack<string>();
-        if (!string.IsNullOrEmpty(root)) { stack.Push(root); }
+        stack.Push(root);
         while (stack.Count > 0)
         {
             string cur = stack.Pop();
@@ -843,21 +866,42 @@ $map    = New-Object 'System.Collections.Generic.Dictionary[int,string]'
 $lines  = New-Object 'System.Collections.Generic.List[string]'
 $total  = [long]0
 $count  = 0
+# 每一项实际排进来多少个文件。收完要对一遍：一个勾上的文件夹如果一个文件
+# 都没排进来（空目录、路径读不到、权限不足），以前是彻底静默的——用户勾了
+# 两项，新机上只出现一项的数据，界面上一个字都不提，只能靠猜。现在逐项
+# 记数，0 文件的项在旧机日志里点名，新机那边也能看到。
+$empties = New-Object 'System.Collections.Generic.List[string]'
 foreach ($it in $Items) {
     $prefix = $it['Rel']
+    $got    = [long]0
     try {
+        $src = [string]$it['Src']
         $isFile = $false
         if ($it['Type'] -eq 'File') { $isFile = $true }
         else {
-            try { $isFile = -not ([System.IO.DirectoryInfo]::new([string]$it['Src'])).Exists } catch { }
+            # 只有「确实存在、而且确实是个文件」才算文件。
+            # 以前这里写的是「DirectoryInfo 不存在就当文件」，于是一个被删掉的
+            # 文件夹会被当成一个 0 字节文件，凭空冒出一条 extra\xxx\xxx 的记录，
+            # 用户在新机上看到的是一个空文件，而不是「这个文件夹没了」。
+            try {
+                if (Test-Path -LiteralPath $src -PathType Leaf) { $isFile = $true }
+            } catch { }
         }
 
         if ($isFile) {
-            $fi  = [System.IO.FileInfo]::new([string]$it['Src'])
-            $rel = "$prefix\" + $fi.Name
-            $map[$count] = $it['Src']
-            $lines.Add("$count`t$($fi.Length)`t$rel")
-            $total += $fi.Length; $count++
+            $fi  = [System.IO.FileInfo]::new($src)
+            # 单个文件也可能已经不在了（用户勾完之后被删/改名）。FileInfo.Length
+            # 对不存在的文件会抛异常，被外层 catch 吞掉，于是这一项无声消失。
+            if ($fi.Exists) {
+                $rel = "$prefix\" + $fi.Name
+                $map[$count] = $src
+                $lines.Add("$count`t$($fi.Length)`t$rel")
+                $total += $fi.Length; $count++; $got = 1
+            }
+        } elseif (-not (Test-Path -LiteralPath $src)) {
+            # 路径根本不在（文件夹被删了/改名了/盘不在）。以前这里会走进
+            # 「当文件处理」的分支，或者被 FastFS 当成空文件夹，两种都是静默的。
+            # 具体的报告由循环末尾统一做（$got 仍是 0），这里只负责别再往下走。
         } else {
             $srcBase = ([string]$it['Src']).TrimEnd('\')
             $useFast = $false
@@ -877,7 +921,7 @@ foreach ($it in $Items) {
                         $rel   = $prefix + '\' + $plain.Substring($srcBase.Length).TrimStart('\')
                         $map[$count] = $plain
                         $lines.Add("$count`t$len`t$rel")
-                        $count++
+                        $count++; $got++
                     }
                     $total += $sub
                 }
@@ -897,7 +941,7 @@ foreach ($it in $Items) {
                             $rel   = "$prefix\$sub2"
                             $map[$count] = $plain
                             $lines.Add("$count`t$($f.Length)`t$rel")
-                            $total += $f.Length; $count++
+                            $total += $f.Length; $count++; $got++
                         }
                     } catch { }
                     try {
@@ -911,11 +955,17 @@ foreach ($it in $Items) {
             }
         }
     } catch { }
+    if ($got -eq 0) {
+        $lbl = [string]$it['Src']
+        if ($it['Type'] -eq 'Sys') { $lbl = [string]$it['Rel'] }
+        $empties.Add($lbl)
+    }
 }
 $State.Map        = $map
 $State.FileLines  = $lines
 $State.FileCount  = $count
 $State.TotalBytes = $total
+$State.EmptyItems = $empties
 $State.PrepDone   = $true
 '@
 
@@ -984,8 +1034,12 @@ while (-not $State.Stop) {
             Send-Json $ctx @{ ok = $true; ready = [bool]$State.SizeDone; sizes = $State.ItemSizes }
         }
         elseif ($path -eq '/api/status') {
+            # empties：排进来 0 个文件的选中项（空目录、路径读不到、权限不足）。
+            # 新机要靠它告诉用户「你勾的这一项什么都没有」，否则用户只会看到
+            # 「勾了两项、只到一项」而界面上没有任何解释。
             Send-Json $ctx @{ ok = $true; ready = [bool]$State.PrepDone;
-                              files = [long]$State.FileCount; bytes = [long]$State.TotalBytes }
+                              files = [long]$State.FileCount; bytes = [long]$State.TotalBytes;
+                              empties = @($State.EmptyItems) }
         }
         elseif ($path -eq '/api/files') {
             # 流式发送。以前用 StringBuilder 把整份清单拼成一个大字符串
@@ -1288,6 +1342,9 @@ try {
             $sr.Dispose(); $rs.Dispose()
             $State.SourceFiles = [long]$s.files
             $State.SourceBytes = [long]$s.bytes
+            # 旧机点名「这些勾选项里一个文件都没有」。必须带回来给用户看：
+            # 否则勾了两项、只到一项时，新机这边没有任何线索可循。
+            if ($s.empties) { $State.EmptyRemote = @($s.empties) }
             $dead = 0
             if ($s.ready) { $ready = $true; break }
         } catch {
@@ -1398,6 +1455,10 @@ $script:State = [hashtable]::Synchronized(@{
     PrepDone   = $false
     FileCount  = 0
     TotalBytes = [long]0
+    # 排进来 0 个文件的选中项（空目录 / 路径读不到）。旧机靠它点名提醒，
+    # 新机通过 /api/status 读到后也会提示——不然用户勾了两项、只到一项，
+    # 界面上没有任何线索。
+    EmptyItems = $null
     FileLines  = $null
     Map        = $null
     Served     = 0
@@ -1422,6 +1483,9 @@ $script:State = [hashtable]::Synchronized(@{
     PlannedBytes = [long]0
     PlannedCount = 0
     Skipped      = 0
+    # 旧机点名「这些勾选项里一个文件都没有」，新机读到后要转告用户。
+    EmptyRemote  = $null
+    EmptyLogged  = $false
     FeedDone     = $false
     FeedError    = ''
 })
@@ -2335,6 +2399,7 @@ function Start-Transfer {
     }
     $st.Errors = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
     $st.Phase = 'wait'; $st.SourceFiles = [long]0; $st.SourceBytes = [long]0
+    $st.EmptyRemote = $null; $st.EmptyLogged = $false
     $st.PlannedBytes = [long]0
     $st.PlannedCount = 0; $st.Skipped = 0; $st.FeedDone = $false; $st.FeedError = ''
 
@@ -2598,6 +2663,13 @@ $timer.Add_Tick({
             $script:PrepPs.Dispose(); $script:PrepPs = $null; $script:PrepHandle = $null
             if ($st.FileCount -eq 0) { Log-Src '警告：清单是 0 个文件，检查一下勾选项。' }
             else { Log-Src ("清单就绪：{0} 个文件，共 {1}" -f $st.FileCount, (FS $st.TotalBytes)) }
+            # 勾上了却一个文件都没排进来的项，必须点名。用户勾了两项、只到一项
+            # 时，以前这里什么都不说，用户只能对着两边的目录自己猜。
+            if ($st.EmptyItems -and @($st.EmptyItems).Count -gt 0) {
+                Log-Src ("注意：下面 {0} 项没有找到任何文件，本次不会传它们：" -f @($st.EmptyItems).Count)
+                foreach ($e in @($st.EmptyItems)) { Log-Src ("  · $e") }
+                Log-Src '  文件夹是空的、或者路径已经不存在（被删/改名/盘没插）。要传就回去确认一下再重新点「开始迁移」。'
+            }
         }
     }
 
@@ -2608,6 +2680,14 @@ $timer.Add_Tick({
 
     # 新机：等清单 / 读清单阶段的提示（生产线程写在 $st 上，这里只读）
     if ($pDst.Visible -and $script:FeedHandle) {
+        # 旧机点名过「这些勾选项里一个文件都没有」。这件事必须让用户看见：
+        # 否则勾了两项只到一项时，用户在新机这边找不到任何解释。
+        if ($st.EmptyRemote -and @($st.EmptyRemote).Count -gt 0 -and -not $st.EmptyLogged) {
+            $st.EmptyLogged = $true
+            Log-Dst ("注意：旧机上下面 {0} 项没找到任何文件，本次不会传：" -f @($st.EmptyRemote).Count)
+            foreach ($e in @($st.EmptyRemote)) { Log-Dst ("  · $e") }
+            Log-Dst '  可能是空文件夹、路径已不存在（被删/改名/盘没插），或权限不足。'
+        }
         if ($st.Phase -eq 'wait') {
             $lbDstInfo.Text = ("旧机整理中…`n已统计 {0} 个文件" -f (FS $st.SourceFiles))
         } elseif ($st.Phase -eq 'listing') {
@@ -2627,8 +2707,13 @@ $timer.Add_Tick({
         # 真出现排不进去的情况（找不到落点的文件），下面会单独报出来。
         $tot = [long]$st.SourceBytes
         if ($tot -le 0) { $tot = [long]$st.PlannedBytes }
+        # 文件数的分母同理：PlannedCount 是边读清单边累加的，读到哪涨到哪，
+        # 拿它当分母会出现「383584 / 403966」这种一路在变的总数。
+        # 旧机声明的是全量，两边用同一个数。
+        $totN = [long]$st.SourceFiles
+        if ($totN -le 0) { $totN = [long]$st.PlannedCount }
         $script:DownTotal = $tot
-        $script:DownCount = [int]$st.PlannedCount
+        $script:DownCount = [int]$totN
         $pct = if ($tot -gt 0) { [int](1000.0 * ($sumB / $tot)) } else { 0 }
         if ($pct -gt 1000) { $pct = 1000 }
         if ($pct -lt 0) { $pct = 0 }
@@ -2637,7 +2722,7 @@ $timer.Add_Tick({
         # 实时速率：最近 3 秒窗口内的平均速度（见 Get-WindowRateText 的注释）
         $rateTxt = Get-WindowRateText $script:DstRateSamples $sumB (Get-Date)
 
-        $info = "{0} / {1} 个文件`n已传 {2} / {3}" -f $sumD, $st.PlannedCount, (FS $sumB), (FS $tot)
+        $info = "{0} / {1} 个文件`n已传 {2} / {3}" -f $sumD, $totN, (FS $sumB), (FS $tot)
         if ($rateTxt) { $info += "　$rateTxt" }
         $lbDstInfo.Text = $info
 
