@@ -645,6 +645,31 @@ if ($text -match '\$chkAll\.Text\s*=\s*''全选' -and $text -match '\$chkAll\.Ad
 } else {
     Bad 'the select-all box is missing from the old-PC panel'
 }
+# It goes directly above the tree, left-aligned with it, and starts UNCHECKED.
+# Checked by default would silently contradict the per-item checkbox state.
+$chkPos = [regex]::Match($text, '\$chkAll\.Location\s*=\s*New-Object\s+System\.Drawing\.Point\((\d+),\s*(\d+)\)')
+$treePos = [regex]::Match($text, '\$treeSrc\.Location\s*=\s*New-Object\s+System\.Drawing\.Point\((\d+),\s*(\d+)\)')
+if ($chkPos.Success -and $treePos.Success -and
+    ([int]$chkPos.Groups[1].Value -eq [int]$treePos.Groups[1].Value) -and
+    ([int]$chkPos.Groups[2].Value -lt [int]$treePos.Groups[2].Value)) {
+    Ok 'the select-all box sits directly above the tree, aligned with it'
+} else {
+    Bad 'the select-all box is not left-aligned above the tree'
+}
+if ($text -match '\$chkAll\.Checked\s*=\s*\$false') {
+    Ok 'the select-all box starts unchecked'
+} else {
+    Bad 'the select-all box does not start unchecked'
+}
+# Only addresses that LAN peers can actually route to may be advertised.
+# A VPN/virtual adapter with no default gateway produced a dead IP that the
+# user was told to type in - the "cannot connect to remote server" report.
+if ($text -match 'Get-NetRoute -DestinationPrefix ''0\.0\.0\.0/0''' -and
+    $text -match 'HasGw' -and $text -match '\$lan\s*=\s*@\(\$ranked') {
+    Ok 'advertised IPs are limited to adapters with a default gateway'
+} else {
+    Bad 'Get-LocalIPs does not filter out gateway-less (virtual/VPN) addresses'
+}
 if ($text -match 'function\s+Start-Transfer' -and $text -match 'function\s+Build-DestMap') {
     $chkBody = [regex]::Match($text, '\$chkAll\.Add_Click\(\{([\s\S]*?)\n\}\)').Groups[1].Value
     if ($chkBody -match 'Set-NodeTreeChecked' -and $chkBody -match 'Update-NodeState') {

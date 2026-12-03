@@ -389,10 +389,61 @@ function Get-Concurrency($combo) {
     if ([int]::TryParse($v, [ref]$n) -and $n -ge 1 -and $n -le 64) { return $n }
     return 4
 }
+# 只列出**内网其他电脑真的能连到**的本机地址。
+#
+# 以前是「所有非 127、非 169.254 的 IPv4 全列出来」。实测踩过坑：装了
+# VPN（TAP-Windows 虚拟网卡）的机器会多出几个地址，比如 192.168.58.121，
+# 而那是一个**没有默认网关**的虚拟网卡——路由表里根本没它通往别的主机的
+# 路。旧机窗口把它排在第一个显示出来，用户照着填，新机报
+# 「无法连接到远程服务器」，试半天试不对。
+#
+# 判据是有没有默认网关（0.0.0.0/0）：有网关的才是真正连着局域网的那块
+# 网卡，别的电脑才可能路由过来。虚拟网卡、未插网线的网口、蓝牙 PAN 都
+# 没有网关，自然被排除。顺带把有线的排在无线前面（有线更稳）。
 function Get-LocalIPs {
-    @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-      Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
-      Select-Object -ExpandProperty IPAddress -Unique)
+    $out = New-Object 'System.Collections.Generic.List[string]'
+    $gwIf = @{}
+    try {
+        foreach ($r in (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)) {
+            $gwIf[[int]$r.InterfaceIndex] = $true
+        }
+    } catch { }
+
+    $cands = @()
+    foreach ($a in (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+        if ($a.IPAddress -like '127.*' -or $a.IPAddress -like '169.254.*') { continue }
+        if ($a.PrefixOrigin -eq 'WellKnown') { continue }   # 自动配置的地址不算
+        $idx = [int]$a.InterfaceIndex
+        # 网卡必须是 Up；虚拟网卡即使 Up 也因为没有网关而被下面的过滤挡掉
+        $up = $false
+        $ad = $null
+        try {
+            $ad = Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue
+            if ($ad) { $up = ($ad.Status -eq 'Up') }
+        } catch { }
+        if (-not $up) { continue }
+        $virtual = $false
+        try {
+            if ($ad) { $virtual = ($ad.InterfaceDescription -match '(?i)virtual|tap|tunnel|vpn|loopback|hyper-v|vmware|virtualbox') }
+        } catch { }
+        $cands += [pscustomobject]@{
+            IP       = [string]$a.IPAddress
+            HasGw    = $gwIf.ContainsKey($idx)
+            Virtual  = $virtual
+            Wireless = ($ad -and $ad.InterfaceDescription -match '(?i)wireless|wi-?fi|802\.11')
+        }
+    }
+
+    # 优先级：有网关 > 非虚拟 > 有线（有线的排前面）
+    $ranked = @($cands | Sort-Object @{E={-not $_.HasGw}}, @{E={$_.Virtual}}, @{E={$_.Wireless}})
+    $lan = @($ranked | Where-Object { $_.HasGw })
+    foreach ($c in $lan) { [void]$out.Add($c.IP) }
+
+    # 一个带网关的都没有（没连局域网）：退回列出真实的非虚拟地址，总比没有强
+    if ($out.Count -eq 0) {
+        foreach ($c in @($cands | Where-Object { -not $_.Virtual })) { [void]$out.Add($c.IP) }
+    }
+    return , $out.ToArray()
 }
 function Safe-Name([string]$p) {
     $t = ($p -replace '[:\\/]+', '_').Trim('_')
@@ -1328,16 +1379,19 @@ $btnAddD.Size = New-Object System.Drawing.Size(158, 32)
 foreach ($b in @($btnStart, $btnStopS, $btnSize, $btnAddD)) { $pSrc.Controls.Add($b) }
 
 # 全选 / 全不选：勾上就把所有分类和子项一起勾上，取消就一起取消。
-# 它只是个开关，默认不勾；用户手动改树里的勾选不会同步回来。
+# 放在分类树的正上方、左对齐（和树的左边缘一条线），一眼就看得出它管的是
+# 下面这棵树。它只是个开关，默认不勾——树里各项该勾的还勾着，用户手动改
+# 树里的勾选也不会同步回来。
 $chkAll = New-Object System.Windows.Forms.CheckBox
 $chkAll.Text = '全选 / 全不选'
-$chkAll.Location = New-Object System.Drawing.Point(528, 64)
-$chkAll.Size = New-Object System.Drawing.Size(160, 24)
+$chkAll.Location = New-Object System.Drawing.Point(16, 92)
+$chkAll.Size = New-Object System.Drawing.Size(160, 22)
+$chkAll.Checked = $false
 $pSrc.Controls.Add($chkAll)
 
 $treeSrc = New-Object System.Windows.Forms.TreeView
-$treeSrc.Location = New-Object System.Drawing.Point(16, 100)
-$treeSrc.Size = New-Object System.Drawing.Size(908, 318)
+$treeSrc.Location = New-Object System.Drawing.Point(16, 116)
+$treeSrc.Size = New-Object System.Drawing.Size(908, 302)
 $treeSrc.CheckBoxes = $true
 $treeSrc.ShowLines = $true
 $treeSrc.ShowPlusMinus = $true
