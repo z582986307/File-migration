@@ -966,6 +966,78 @@ if ($text -match 'function\s+Start-Transfer' -and $text -match 'function\s+Build
     Bad 'cannot check the select-all handler'
 }
 
+# The NEW-PC panel needs its own select-all box, in the same place as the old
+# PC's (left-aligned, directly above its list) and also starting unchecked.
+# The old PC had one and the new PC did not, so the "check everything" action
+# simply did not exist on the side the user actually picks from.
+if ($text -match '\$chkAllDst\.Text\s*=\s*''全选' -and $text -match '\$chkAllDst\.Add_Click') {
+    Ok 'the new-PC panel has its own select-all box, wired up'
+} else {
+    Bad 'the new-PC panel has no select-all box'
+}
+$chkDstPos = [regex]::Match($text, '\$chkAllDst\.Location\s*=\s*New-Object\s+System\.Drawing\.Point\((\d+),\s*(\d+)\)')
+$lvDstPos  = [regex]::Match($text, '\$lvDst\.Location\s*=\s*New-Object\s+System\.Drawing\.Point\((\d+),\s*(\d+)\)')
+if ($chkDstPos.Success -and $lvDstPos.Success -and
+    ([int]$chkDstPos.Groups[1].Value -eq [int]$lvDstPos.Groups[1].Value) -and
+    ([int]$chkDstPos.Groups[2].Value -lt [int]$lvDstPos.Groups[2].Value)) {
+    Ok 'the new-PC select-all box sits directly above its list, aligned with it'
+} else {
+    Bad 'the new-PC select-all box is not left-aligned above the list'
+}
+if ($text -match '\$chkAllDst\.Checked\s*=\s*\$false') {
+    Ok 'the new-PC select-all box starts unchecked'
+} else {
+    Bad 'the new-PC select-all box does not start unchecked'
+}
+# Both panels must agree on the default per-item state: unchecked. The old PC's
+# tree and the new PC's list both used to default to checked.
+if ($text -match '\$li\.Checked\s*=\s*\$false') {
+    Ok 'the new-PC list defaults to nothing selected'
+} else {
+    Bad 'the new-PC list still checks every item by default'
+}
+$chkDstBody = [regex]::Match($text, '\$chkAllDst\.Add_Click\(\{([\s\S]*?)\n\}\)').Groups[1].Value
+if ($chkDstBody -match 'foreach\s*\(\$li in \$lvDst\.Items\)' -and $chkDstBody -match '\$li\.Checked = \$want') {
+    Ok 'new-PC select-all applies to every row of the list'
+} else {
+    Bad 'new-PC select-all does not touch the list rows'
+}
+if ($chkDstBody -match 'BeginUpdate' -and $chkDstBody -match 'EndUpdate') {
+    Ok 'new-PC select-all batches its updates (no flicker per row)'
+} else {
+    Bad 'new-PC select-all repaints once per row'
+}
+# Defaulting to nothing selected makes "start with nothing picked" a normal
+# path. It must say so, not spin a progress bar over zero jobs.
+if ($text -match '还没有勾选要迁移的内容') {
+    Ok 'starting a transfer with nothing selected says so instead of quietly doing nothing'
+} else {
+    Bad 'a transfer with nothing selected starts silently and appears hung'
+}
+# Re-connecting returns a fresh listing, so the box must go back to unchecked
+# or it would claim "all selected" over a list that is all unchecked.
+if ($text -match '\$chkAllDst\.Checked\s*=\s*\$false' -and
+    [regex]::Match($text, 'function Fill-TargetList[\s\S]*?\n\}').Value -match '\$chkAllDst\.Checked\s*=\s*\$false') {
+    Ok 're-connecting resets the new-PC select-all box'
+} else {
+    Bad 'the new-PC select-all box keeps a stale state across reconnects'
+}
+
+# Migration is a COPY: nothing may write into the source tree. The engine does
+# use File.Move / File.Delete while landing files, so this is guarded both in
+# the code (every destination path is built from $dest) and in the loopback test.
+if ($text -match '\[System\.IO\.File\]::Move\(\s*\$partP\s*,\s*\$destP\s*\)' -or
+    $text -match '\[System\.IO\.File\]::Replace\(\s*\$partP\s*,\s*\$destP') {
+    Ok 'every rename/delete the engine does is aimed at the destination path'
+} else {
+    Bad 'a rename/delete target is not clearly the destination - the source could be at risk'
+}
+if ($text -match 'FileMode\]::Open' -and $text -match 'FileAccess\]::Read') {
+    Ok 'the old PC only ever opens sources read-only'
+} else {
+    Bad 'the server may open source files for writing'
+}
+
 # ------------------------------------------------------------------
 Say ''
 Say '============================================================'

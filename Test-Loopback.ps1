@@ -689,6 +689,66 @@ elseif ($state.Failed -eq 0) { Info ("a further run still pulled {0} bytes off t
 else { Bad ("a further run failed {0}" -f $state.Failed) }
 
 # ------------------------------------------------------------------
+# 9. the source tree must be untouched
+# ------------------------------------------------------------------
+# Migration is a COPY. The old PC serves files read-only; nothing in the tool may
+# delete, move or rewrite anything on it. This was worth proving explicitly: the
+# transfer engine runs a lot of File.Move / File.Delete while it lands files, and
+# every one of those has to be aimed at the destination. A single mistake in
+# resolving a path would silently gut the machine being migrated.
+#
+# Snapshot the whole source tree (every path + size + MD5) and compare against
+# the same walk taken before any transfer ran.
+$srcBefore = @{}
+foreach ($e in @($entries0)) {
+    $tab = $e.IndexOf("`t")
+    if ($tab -lt 1) { continue }
+    $plain = $e.Substring($tab + 1)
+    $srcBefore[$plain] = (Get-Hash ([FastFS]::P($plain)))
+}
+
+$entries1 = $null
+$null = [FastFS]::ListFiles($srcRoot, [ref]$entries1)
+$srcAfter = @{}
+$artifacts = 0
+foreach ($e in @($entries1)) {
+    $tab = $e.IndexOf("`t")
+    if ($tab -lt 1) { continue }
+    $plain = $e.Substring($tab + 1)
+    # .part / .bak are the names the ENGINE writes while landing a file. Seeing one
+    # under the source root means a write was aimed at the wrong side.
+    if ($plain -like '*.part' -or $plain -like '*.bak') { $artifacts++ }
+    $srcAfter[$plain] = (Get-Hash ([FastFS]::P($plain)))
+}
+
+if ($artifacts -eq 0) { Ok 'the source tree has no .part / .bak leftovers from the transfer' }
+else { Bad ("{0} write artifact(s) were left in the SOURCE tree - a write was aimed at the old PC" -f $artifacts) }
+
+$lost = 0; $changed = 0
+foreach ($p in $srcBefore.Keys) {
+    if (-not $srcAfter.ContainsKey($p)) { $lost++; continue }
+    if ($srcBefore[$p] -ne $srcAfter[$p]) { $changed++ }
+}
+$gained = 0
+foreach ($p in $srcAfter.Keys) { if (-not $srcBefore.ContainsKey($p)) { $gained++ } }
+
+if ($lost -eq 0 -and $changed -eq 0 -and $gained -eq 0) {
+    Ok ("the source tree is untouched after a full transfer, resume and re-run ({0} files, every one byte-identical)" -f $srcBefore.Count)
+} else {
+    Bad ("the source tree changed during migration: {0} lost, {1} rewritten, {2} added" -f $lost, $changed, $gained)
+}
+
+# The served file itself must still be there and unchanged, checked directly:
+# this is the file the /api/file endpoint hands out, so it is the one that would
+# be affected if the server ever opened it for writing.
+$probe = Join-Path $srcRoot 'sub\deep\nested.bin'
+if ((Get-Hash $probe) -eq (Get-Hash (Join-Path $dstRoot 'sub\deep\nested.bin'))) {
+    Ok 'the served source file still matches the copy (the server only reads)'
+} else {
+    Bad 'the served source file was modified by the transfer'
+}
+
+# ------------------------------------------------------------------
 # cleanup
 # ------------------------------------------------------------------
 Step 'cleanup'

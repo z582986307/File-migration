@@ -1834,7 +1834,8 @@ $lbDstInfo.ForeColor = $cDim
 $lbDstInfo.Text = '（配对码显示在旧机窗口顶部）'
 $pDst.Controls.Add($lbDstInfo)
 
-# 并发数（和旧机面板同一个含义）
+# 并发数（和旧机面板同一个含义）。仍然放在右侧，和左边新加的
+# 「全选 / 全不选」同一行——两者 x 不重叠（16..176 与 558 起）。
 $pDst.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
     Text = '并发数'; Location = New-Object System.Drawing.Point(558, 60); Size = New-Object System.Drawing.Size(56, 22) }))
 $cmbDstConc = New-Object System.Windows.Forms.ComboBox
@@ -1847,6 +1848,17 @@ $pDst.Controls.Add((New-Object System.Windows.Forms.Label -Property @{
     Text = '（同时下载几个文件）'
     Location = New-Object System.Drawing.Point(734, 60); Size = New-Object System.Drawing.Size(190, 22)
     ForeColor = $cDim }))
+
+# 全选 / 全不选：和旧机面板同一个位置、同一个写法——分类列表正上方、与列表
+# 左边缘对齐（16,60），一眼就看得出它管的是下面这个列表。默认不勾，只是个开关。
+# 以前新机这边**根本没有**这个勾选框，几十项内容只能一项一项点，用户明确要求
+# 两个面板保持一致。
+$chkAllDst = New-Object System.Windows.Forms.CheckBox
+$chkAllDst.Text = '全选 / 全不选'
+$chkAllDst.Location = New-Object System.Drawing.Point(16, 60)
+$chkAllDst.Size = New-Object System.Drawing.Size(160, 22)
+$chkAllDst.Checked = $false
+$pDst.Controls.Add($chkAllDst)
 
 $lvDst = New-Object System.Windows.Forms.ListView
 $lvDst.Location = New-Object System.Drawing.Point(16, 86)
@@ -2422,6 +2434,9 @@ function Http-Json([string]$url) {
 
 function Fill-TargetList($inv) {
     $lvDst.BeginUpdate(); $lvDst.Items.Clear(); $lvDst.Groups.Clear()
+    # 重新连接旧机就是一份全新的清单，全选框跟着回到不勾的状态，
+    # 否则它会停在上一份清单的「已全选」上，和列表里实际全不勾对不上。
+    $chkAllDst.Checked = $false
     $groups = @{}
     foreach ($it in $inv.items) {
         $g = [string]$it.group
@@ -2440,7 +2455,10 @@ function Fill-TargetList($inv) {
         # 注意：$it 是 ConvertFrom-Json 出来的对象，只能用 .rel 取，
         # 不能用 $it['rel']（那种写法对 PSCustomObject 会返回空）。
         $li.Tag = @{ Id = [string]$it.id; Rel = [string]$it.rel }
-        $li.Checked = $true
+        # 默认全不勾（原来是全勾）。新机一打开就是「什么都不要」，勾什么传什么，
+        # 不会在用户没看清单之前就往新机上写东西，也不会去一个个取消。
+        # 要全搬就点上方的「全选 / 全不选」。
+        $li.Checked = $false
         $lvDst.Items.Add($li) | Out-Null
     }
     $lvDst.EndUpdate()
@@ -2502,6 +2520,17 @@ function Start-Transfer {
     $code = $txtCode.Text.Trim()
     $st = $script:State
     if (-not $script:InvMap) { Note '还没连接旧机。'; return }
+
+    # 默认全不勾之后，「一项没勾就点开始迁移」变成很容易踩到的路径。以前默认
+    # 全勾，点下去总有东西传；现在不检查的话，用户会看到进度条一动不动、
+    # 日志也不吭声——像是程序卡住了。明确说一句。
+    $picked = 0
+    foreach ($li in $lvDst.Items) { if ($li.Checked) { $picked++ } }
+    if ($picked -eq 0) {
+        Note '还没有勾选要迁移的内容。勾上要搬的项，或者点上面的「全选 / 全不选」，再点开始迁移。'
+        Log-Dst '已中止：一项都没有勾选。'
+        return
+    }
 
     $destMap = Build-DestMap
     $bad = @()
@@ -3010,6 +3039,22 @@ $chkAll.Add_Click({
     $msg = '已全不选。'
     if ($want) { $msg = '已全选。' }
     Log-Src $msg
+})
+
+# 新机面板的「全选 / 全不选」。ListView 的勾选和 TreeView 不同：改
+# `$li.Checked` 不会触发任何事件，所以这里不需要 TreeGuard，直接一次
+# BeginUpdate/EndUpdate 批量改完即可。
+$chkAllDst.Add_Click({
+    $want = $chkAllDst.Checked
+    $lvDst.BeginUpdate()
+    try {
+        foreach ($li in $lvDst.Items) { $li.Checked = $want }
+    } finally {
+        $lvDst.EndUpdate()
+    }
+    $msg = '已全不选。'
+    if ($want) { $msg = '已全选。' }
+    Log-Dst $msg
 })
 
 $btnSize.Add_Click({ Start-SizeScan; Log-Src '正在重新统计大小…' })
