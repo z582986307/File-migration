@@ -398,6 +398,36 @@ function FS([double]$b) {
     if ($b -ge 1KB) { return ('{0:N0} KB' -f ($b / 1KB)) }
     return ('{0:N0} B' -f $b)
 }
+#  实时速率的采样窗口（秒）。
+#
+#  以前是拿「这次 tick 和上次 tick」的字节差除以间隔，也就是 0.5 秒的瞬时值。
+#  传输本身就是一阵一阵的（一个文件下完到下一个开始之间有间隙），0.5 秒的
+#  采样大概率正好落在两次突发之间，取到的差就是 0——界面上速度长期显示
+#  「0 B/s」，看着像根本没在跑，其实一直在传。
+#
+#  改成按最近 10 秒的滑动窗口算平均。窗口不能太短：传输本身就是一阵一阵的
+#  （一批文件下完、正在写入磁盘、正在建下一条连接，中间会有好几秒没有新字节），
+#  窗口短了会把这些正常间隙当成 0，界面上就是速度反复归零。10 秒足够盖住这些
+#  间隙，又能在一分钟内看出快慢变化。真的彻底不动了，10 秒后照样会读到 0。
+$script:RateWindowSec = 10.0
+
+#  传进来的是该面板的采样列表（@{T=时刻; B=累计字节}），加上本次的读数。
+#  丢掉超出窗口的旧样本后，用「窗口内字节增量 ÷ 实际跨度」算速率。
+#  ArrayList 是引用类型，这里直接改调用方的那个列表。
+function Get-WindowRateText($samples, [long]$bytes, [datetime]$now) {
+    [void]$samples.Add(@{ T = $now; B = $bytes })
+    while ($samples.Count -gt 0 -and ($now - $samples[0].T).TotalSeconds -gt $script:RateWindowSec) {
+        $samples.RemoveAt(0)
+    }
+    # 只有一个样本（刚开传、或中间断了一大截）时没有跨度可言，这一拍先不显示，
+    # 下一拍就有两个了。宁可空着，也不要显示一个假的 0 B/s。
+    if ($samples.Count -lt 2) { return '' }
+    $first = $samples[0]
+    $span  = ($now - $first.T).TotalSeconds
+    if ($span -lt 0.4) { return '' }
+    return (Get-RateText ([double]($bytes - $first.B)) $span)
+}
+
 # 速率：传进来的是「两次采样之间新增的字节数」和「间隔秒数」。
 # 界面上要的是一眼能看懂的读数，所以小于 1 MB/s 时退回 KB/s。
 function Get-RateText([double]$deltaBytes, [double]$seconds) {
@@ -2428,10 +2458,10 @@ function Apply-Local([string]$oldUser) {
 #  定时器：刷新界面
 # ==================================================================
 $script:SizesReady = $false
-# 实时速率的采样基准：B 是上次采样时的累计字节，T 是上次采样时刻。
-# 两个面板各一套，互不干扰。
-$script:SrcRateB = [long]0; $script:SrcRateT = $null
-$script:DstRateB = [long]0; $script:DstRateT = $null
+# 实时速率的采样样本：每拍追加一条 @{T=时刻; B=累计字节}，只保留最近几秒。
+# 两个面板各一套，互不干扰。用 ArrayList（引用类型），传给函数后能在里面就地裁剪。
+$script:SrcRateSamples = New-Object System.Collections.ArrayList
+$script:DstRateSamples = New-Object System.Collections.ArrayList
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 500
 $timer.Add_Tick({
@@ -2463,18 +2493,8 @@ $timer.Add_Tick({
         $srvBytes  = [long]$cs.ServedBytes
         $st.Served = $srvServed
 
-        # 实时速率：拿这次采样和上次采样的字节数差值除以实际间隔秒数。
-        # 不做平滑——用户要的是「现在多快」，数字抖一点没关系。
-        $now = Get-Date
-        $rateTxt = ''
-        if ($script:SrcRateT -and $srvBytes -ge $script:SrcRateB) {
-            $secs = ($now - $script:SrcRateT).TotalSeconds
-            if ($secs -ge 0.2) {
-                $rateTxt = Get-RateText ([double]($srvBytes - $script:SrcRateB)) $secs
-            }
-        }
-        if ($srvBytes -ne $script:SrcRateB) { $script:SrcRateB = $srvBytes }
-        $script:SrcRateT = $now
+        # 实时速率：最近 3 秒窗口内的平均速度（见 Get-WindowRateText 的注释）
+        $rateTxt = Get-WindowRateText $script:SrcRateSamples $srvBytes (Get-Date)
 
         if (-not $st.PrepDone) {
             $lbSrcStatus.Text = '正在统计要传输的文件…'
@@ -2519,15 +2539,8 @@ $timer.Add_Tick({
         if ($pct -lt 0) { $pct = 0 }
         $prg.Value = $pct
 
-        # 实时速率：这次采样和上次采样的字节差 ÷ 实际间隔秒数
-        $now = Get-Date
-        $rateTxt = ''
-        if ($script:DstRateT -and $sumB -ge $script:DstRateB) {
-            $secs = ($now - $script:DstRateT).TotalSeconds
-            if ($secs -ge 0.2) { $rateTxt = Get-RateText ([double]($sumB - $script:DstRateB)) $secs }
-        }
-        if ($sumB -ne $script:DstRateB) { $script:DstRateB = $sumB }
-        $script:DstRateT = $now
+        # 实时速率：最近 3 秒窗口内的平均速度（见 Get-WindowRateText 的注释）
+        $rateTxt = Get-WindowRateText $script:DstRateSamples $sumB (Get-Date)
 
         $info = "{0} / {1} 个文件`n已传 {2} / {3}" -f $sumD, $st.PlannedCount, (FS $sumB), (FS $tot)
         if ($rateTxt) { $info += "　$rateTxt" }

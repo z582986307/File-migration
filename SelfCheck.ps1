@@ -150,7 +150,7 @@ if ($dynReal.Count -gt 0) {
 Say ''
 Say '[4/6] Structure'
 $required = @(
-    'FS', 'Get-RateText', 'Get-Concurrency', 'Safe-Name', 'Get-SubDirs', 'Get-DirFiles', 'Test-HasSubDir',
+    'FS', 'Get-RateText', 'Get-WindowRateText', 'Get-Concurrency', 'Safe-Name', 'Get-SubDirs', 'Get-DirFiles', 'Test-HasSubDir',
     'Get-Catalog', 'Export-SysItem', 'New-DummyNode', 'New-FolderNode',
     'Get-ChildNodes', 'Set-NodeTreeChecked', 'Update-NodeState', 'Refresh-Ancestors',
     'Expand-Node', 'Collect-CheckedNodes', 'Node-ToPrepItem', 'Node-ToInvItem',
@@ -512,6 +512,21 @@ if ($text -match '\$script:SrvWorkers' -and $text -match '\$script:DownWorkers')
     Bad 'worker lists missing - exit cleanup would leave orphan powershell.exe'
 }
 
+# The live speed readout must average over a window, not divide one 0.5s tick by
+# the next. Transfers arrive in bursts (a file finishes, the next has not started
+# yet), so the per-tick difference is 0 most of the time and the UI sat at
+# "0 B/s" while data was plainly still moving.
+if ($text -match 'function\s+Get-WindowRateText' -and $text -match '\$script:RateWindowSec') {
+    Ok 'live speed is averaged over a sample window (per-tick deltas read 0 on a bursty transfer)'
+} else {
+    Bad 'live speed uses per-tick deltas - it would sit at 0 B/s through every burst gap'
+}
+if ($text -match 'SrcRateSamples' -and $text -match 'DstRateSamples') {
+    Ok 'both panels keep their own rate sample list'
+} else {
+    Bad 'rate sample lists missing - the two panels would share one sample stream'
+}
+
 # ReadWriteTimeout rejects 0 with an ArgumentOutOfRangeException at runtime
 # ("only Timeout.Infinite or a value greater than 0"), which killed the very
 # first migration attempt. "no timeout" must be written as Timeout.Infinite.
@@ -635,7 +650,7 @@ if ($nonComment -match '\w+\s+\(if\s*\(') {
 } else {
     Ok 'no if-statement used where an expression is required'
 }
-if ($text -match 'function\s+Get-RateText' -and $text -match 'SrcRateB' -and $text -match 'DstRateB') {
+if ($text -match 'function\s+Get-RateText' -and $text -match 'SrcRateSamples' -and $text -match 'DstRateSamples') {
     Ok 'both panels sample their byte counters and show a rate'
 } else {
     Bad 'the live rate display is missing from one of the panels'
