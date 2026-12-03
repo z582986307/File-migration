@@ -444,6 +444,7 @@ function Start-Download {
             [void]$ps.AddArgument('127.0.0.1')
             [void]$ps.AddArgument('424242')
             [void]$ps.AddArgument($w)
+            [void]$ps.AddArgument([Math]::Max(16, $TDstConc * 2))
             $h = $ps.BeginInvoke()
             $workers += @{ Ps = $ps; Handle = $h }
         } catch {

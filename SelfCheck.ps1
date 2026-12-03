@@ -466,6 +466,44 @@ if ($text -match 'DefaultConnectionLimit') {
 } else {
     Bad 'DefaultConnectionLimit is never set - concurrency would be capped at 2 sockets'
 }
+# Setting DefaultConnectionLimit alone does NOT fix a ServicePoint that already
+# exists. The target-PC connect step (/api/ping) creates the ServicePoint while
+# the limit is still the framework default of 2, and .NET never re-reads the
+# default for it afterwards. Measured on the real old machine:
+#     after connect probe, ServicePoint.ConnectionLimit = 2
+#     after DefaultConnectionLimit = 32, same ServicePoint = 2   <- still 2
+# With 16 download workers sharing 2 sockets, and a big file holding each one,
+# every other file sits in the connection pool, Times out at 30s, retries, and
+# the migration looks frozen ("it stopped transferring"). The limit has to be
+# raised on the ServicePoint object itself.
+if ($text -match 'FindServicePoint' -and $text -match '\.ConnectionLimit\s*=') {
+    Ok 'the per-host ServicePoint connection limit is raised, not just the default'
+} else {
+    Bad 'only DefaultConnectionLimit is set - an already-created ServicePoint stays pinned at 2 and 16 workers share 2 sockets'
+}
+# ReadWriteTimeout is PER READ, not per response. Measured: a server that
+# stalls 6s mid-body makes a 2s ReadWriteTimeout throw at 2.2s. So it must be
+# a "peer went silent" guard, not "how long may this file take". A day-long
+# value meant a wedged read froze a worker for 24 hours.
+if ($text -match 'ReadWriteTimeout\s*=\s*86400000') {
+    Bad 'ReadWriteTimeout is 24 hours - a stalled read would freeze that worker for a day'
+} else {
+    Ok 'no day-long ReadWriteTimeout (a stalled read fails and retries instead)'
+}
+if ($text -match '\[System\.Threading\.Timeout\]::Infinite' -and
+    $text -match '\$rq\.ReadWriteTimeout\s*=\s*\[System\.Threading\.Timeout\]::Infinite') {
+    Bad 'a request sets ReadWriteTimeout to Infinite - a silent peer would block it forever'
+} else {
+    Ok 'no request waits forever for a silent peer'
+}
+# A FileStream left open on an exception keeps the half-written file locked by
+# this process: seen on the real run (qdrant.exe held open), the retry cannot
+# even reopen it, and the user cannot move or delete the folder.
+if ($text -match 'if\s*\(\$outs\)\s*\{\s*try\s*\{\s*\$outs\.Dispose') {
+    Ok 'the download destination is disposed in finally (no locked half-written file)'
+} else {
+    Bad 'the destination FileStream is not closed on error - the file stays locked'
+}
 
 # workers are tracked in lists that the cleanup path walks
 if ($text -match '\$script:SrvWorkers' -and $text -match '\$script:DownWorkers') {

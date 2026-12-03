@@ -79,6 +79,36 @@ Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
 
+# 进程一启动就把「每台主机最多几条并发 TCP」调到 64，必须在这里做，不能等到
+# 点「开始迁移」——原因见下面 Set-HostConnectionLimit 的注释。
+#
+# 背景：新机的「连接」按钮要先发 /api/ping 和 /api/inventory，.NET 就在那一刻
+# 为旧机建好了 ServicePoint，并按当时的 DefaultConnectionLimit（.NET 默认 2）
+# 定死连接上限。之后再改 DefaultConnectionLimit 对已存在的 ServicePoint 完全
+# 无效，16 个下载线程只能共用 2 条 TCP。实测（真实旧机 172.17.1.233:8788）：
+#   DefaultConnectionLimit 在首次请求前 = 2
+#   首次请求后 ServicePoint.ConnectionLimit = 2
+#   改成 32 之后，同一个 ServicePoint 仍然是 2   ← 这就是「传一半不动了」的真凶
+# 改成 64 之后，同一个 ServicePoint 立刻变 64。
+try { [System.Net.ServicePointManager]::DefaultConnectionLimit = 64 } catch { }
+# 线程池默认每 500 毫秒才新起一个线程，海量小文件时并发根本爬不起来。
+try { [System.Threading.ThreadPool]::SetMinThreads(64, 64) } catch { }
+
+# 把「到某台主机的最大并发连接数」调到 $n。
+#
+# 必须显式改 ServicePoint 上的数，光改 ServicePointManager.DefaultConnectionLimit
+# 不够：后者只在第一次为某台主机创建 ServicePoint 时读一次，而新机在「连接」
+# 那一步就已经把 ServicePoint 建好了（那时还没调大）。这里是补一刀，防止用户
+# 先点过连接、再点开始迁移的顺序绕过初始化时的设置。
+function Set-HostConnectionLimit([string]$ip, [int]$port, [int]$n) {
+    if (-not $ip) { return }
+    try {
+        $u  = [uri]"http://$ip`:$port/"
+        $sp = [System.Net.ServicePointManager]::FindServicePoint($u)
+        if ($sp) { $sp.ConnectionLimit = $n }
+    } catch { }
+}
+
 # ==================================================================
 #  高速文件系统辅助类
 #
@@ -1031,7 +1061,7 @@ $State.Listening = $false
 #  这样不用加锁也不会丢数。
 # ==================================================================
 $DownCode = @'
-param($State, $Queue, $Port, $IP, $Code, $WorkerId)
+param($State, $Queue, $Port, $IP, $Code, $WorkerId, $ConnLimit)
 $id   = [string]$WorkerId
 $bKey = 'b' + $id
 $dKey = 'd' + $id
@@ -1041,6 +1071,16 @@ $done   = [long]0
 $failed = [long]0
 # 1MB 缓冲区只分配一次，循环里反复用
 $buf = New-Object byte[] (1MB)
+
+# 每台主机的最大并发连接数在这里再确认一次。新机点「连接」时 .NET 就已经为旧机
+# 建好 ServicePoint 并把上限按当时的值钉死了，主线程之后再改默认值对它无效——
+# 16 个下载线程于是只能挤 2 条 TCP，每条都被一个大文件占住，其余的排在池子里
+# 等到超时，看起来就是「传一半彻底不动」。只做一次，不进热循环。
+try {
+    $sp = [System.Net.ServicePointManager]::FindServicePoint([uri]"http://$IP`:$Port/")
+    if ($sp -and $sp.ConnectionLimit -lt $ConnLimit) { $sp.ConnectionLimit = $ConnLimit }
+} catch { }
+
 while (-not $State.Stop) {
     $j = $null
     # 有界阻塞队列：空的时候这里会等，不会空转烧 CPU。
@@ -1072,27 +1112,43 @@ while (-not $State.Stop) {
         try {
             $url = "http://$IP`:$Port/api/file?code=$Code&i=$idx"
             $rq = [System.Net.HttpWebRequest]::Create($url)
+            # Timeout 只管「从发出请求到响应头到达」这一段（实测确认：它不覆盖
+            # 响应体，体上停顿多久都不会触发它）。30 秒是排队等连接 + 旧机开始
+            # 响应的上限，足够了。
             $rq.Timeout = 30000
-            # 单个大文件的读超时给足：一个 50GB 的文件在 10MB/s 的老网络上
-            # 要 5000 秒，30 分钟（默认值）会让它中途失败。放到 24 小时，
-            # 实际上等于不超时，真要停就按「取消」（Stop 会中断循环）。
-            $rq.ReadWriteTimeout = 86400000
+            # ReadWriteTimeout 是**每一次读**的超时（实测确认：服务端在响应体中间
+            # 停 6 秒，这个值设 2 秒就恰好在 2.2 秒抛「操作已超时」）。所以这里
+            # 必须是「多久没收到任何数据就认为断了」，而不是「整个文件多久传完」——
+            # 以前写的是 24 小时，等于一旦对端哑火，工作线程就干等一整天，界面
+            # 上看到的就是「传一半彻底不动」。60 秒足够容纳网络的正常抖动和 TCP
+            # 重传，真停了就抛异常，交给下面的重试从断点接着传。
+            # 大文件不受影响：只要数据在流动，每次 Read 都会很快返回。
+            $rq.ReadWriteTimeout = 60000
             # 复用连接：一百多万个文件如果每个都重新建 TCP，光是握手就能耗掉几小时
             $rq.KeepAlive = $true
             if ($have -gt 0 -and $have -lt $size) { $rq.AddRange($have) }
-            $rs  = $rq.GetResponse()
-            $in  = $rs.GetResponseStream()
-            $mode = if ($have -gt 0 -and $have -lt $size) { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }
-            $outs = [System.IO.FileStream]::new([string]$dest, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-            while ($true) {
-                if ($State.Stop) { break }
-                $r = $in.Read($buf, 0, $buf.Length)
-                if ($r -le 0) { break }
-                $outs.Write($buf, 0, $r)
-                $bytes += $r
-                $State.Counters[$bKey] = $bytes
+            $rs  = $null; $in = $null; $outs = $null
+            try {
+                $rs  = $rq.GetResponse()
+                $in  = $rs.GetResponseStream()
+                $mode = if ($have -gt 0 -and $have -lt $size) { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }
+                $outs = [System.IO.FileStream]::new([string]$dest, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                while ($true) {
+                    if ($State.Stop) { break }
+                    $r = $in.Read($buf, 0, $buf.Length)
+                    if ($r -le 0) { break }
+                    $outs.Write($buf, 0, $r)
+                    $bytes += $r
+                    $State.Counters[$bKey] = $bytes
+                }
+            } finally {
+                # 必须保证关掉：以前读中途抛异常时这个 FileStream 一直开着，
+                # 目标文件被本进程独占锁住，接着重试自己都打不开（别的程序
+                # 想动这个文件也会被拒），盘的占用空间也一直挂着。
+                if ($outs) { try { $outs.Dispose() } catch { } }
+                if ($in)   { try { $in.Dispose() }   catch { } }
+                if ($rs)   { try { $rs.Dispose() }   catch { } }
             }
-            $outs.Dispose(); $in.Dispose(); $rs.Dispose()
             $now = ([System.IO.FileInfo]::new([string]$dest)).Length
             if ($now -eq $size) { $ok = $true }
             else { $State.Errors.Add("$rel 大小不符（$now / $size）") }
@@ -1162,10 +1218,12 @@ try {
     # 2) 拉清单，逐条解析落点后入队
     $State.Phase = 'listing'
     $rq = [System.Net.HttpWebRequest]::Create("http://$IP`:$Port/api/files?code=$Code")
-    # 读清单不设读超时：几十万行流式返回，中间任何停顿都可能超过默认值。
-    # 注意 ReadWriteTimeout 不接受 0，只能用 Timeout.Infinite（-1）。
+    # 读清单：同样是「每一次读」的超时。几十万行的流式响应，只要数据在流动
+    # 每次读都会很快返回，60 秒足够；真停了就报错，而不是像以前那样无限等下去
+    # （以前这里写的是 Timeout.Infinite，旧机一旦哑火，界面就永远停在
+    # 「正在整理待传清单…」，用户看到的就是「不传了」）。
     $rq.Timeout = 180000
-    $rq.ReadWriteTimeout = [System.Threading.Timeout]::Infinite
+    $rq.ReadWriteTimeout = 60000
     $rq.KeepAlive = $true
     $rs = $rq.GetResponse()
     $sr = New-Object System.IO.StreamReader($rs.GetResponseStream(), [System.Text.Encoding]::UTF8)
@@ -2150,9 +2208,11 @@ function Start-Transfer {
     $conc = Get-Concurrency $cmbDstConc
     $script:Concurrency = $conc
 
-    # 连接池上限 + 线程池起步线程数，否则并发再多也只有 2 条 TCP、
-    # 线程还要按 500ms 一个慢慢爬，对海量小文件尤其致命。
-    try { [System.Threading.ThreadPool]::SetMinThreads(64, 64) } catch { }
+    # 连接池上限。初始化时已经设过 DefaultConnectionLimit，但「连接」那一步
+    # 早就把旧机的 ServicePoint 建出来了、上限已经被钉死成 2，所以这里必须
+    # 再显式改一次那个 ServicePoint 上的值，否则 16 个下载线程只会分到 2 条
+    # TCP——表现就是传一会儿彻底不动（每条连接都被一个大文件占住）。
+    Set-HostConnectionLimit $ip $port ([Math]::Max(16, $conc * 2))
     try { [System.Net.ServicePointManager]::DefaultConnectionLimit = [Math]::Max(16, $conc * 2) } catch { }
 
     $st.Done = 0; $st.Bytes = 0; $st.Failed = 0; $st.Finished = $false; $st.Index = 0
@@ -2184,6 +2244,7 @@ function Start-Transfer {
         [void]$wps.AddArgument($ip)
         [void]$wps.AddArgument($code)
         [void]$wps.AddArgument($w)
+        [void]$wps.AddArgument([Math]::Max(16, $conc * 2))
         try { $h = $wps.BeginInvoke() } catch { continue }
         $script:DownWorkers += @{ Ps = $wps; Handle = $h }
     }
