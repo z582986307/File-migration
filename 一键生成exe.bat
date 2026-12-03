@@ -29,7 +29,8 @@ echo    Step 0  drive diagnostic
 echo    Step 1  fix file encoding (UTF-8 BOM)
 echo    Step 2  end-to-end transfer test on this PC
 echo    Step 3  static checks (syntax / API / logic)
-echo    Step 4  compile the exe
+echo    Step 4  build the single-file PC-Migrate.cmd
+echo    Step 5  compile the exe (optional, antivirus false-positive)
 echo.
 echo    Steps 2 needs administrator rights - it will ask.
 echo    Do not close this window.
@@ -89,7 +90,15 @@ if errorlevel 1 set FAILED=1
 
 echo.
 echo ============================================================
-echo    Step 4 / 5   compiling
+echo    Step 4 / 6   building the single-file launcher
+echo ============================================================
+echo.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Build-CMD.ps1"
+if errorlevel 1 set FAILED=1
+
+echo.
+echo ============================================================
+echo    Step 5 / 6   compiling the exe
 echo ============================================================
 echo.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Build-EXE.ps1"
@@ -106,15 +115,16 @@ echo ============================================================
 echo    ALL DONE
 echo ============================================================
 echo.
-echo    File: %~dp0PC-Migrate-GUI.exe
-for %%A in ("%~dp0PC-Migrate-GUI.exe") do echo    Size: %%~zA bytes
+echo    >>> COPY THIS ONE FILE TO BOTH COMPUTERS: <<<
 echo.
-echo    Copy this exe to both computers, then double-click it.
-echo      Old PC -^> click the LEFT  button
-echo      New PC -^> click the RIGHT button
+echo    File: %~dp0PC-Migrate.cmd
+if exist "%~dp0PC-Migrate.cmd" for %%A in ("%~dp0PC-Migrate.cmd") do echo    Size: %%~zA bytes
+echo      Double-click it. It asks for administrator rights itself.
+echo      Nothing else needs to go with it.
 echo.
-echo    First launch: Windows may warn "Unknown publisher".
-echo    Click "More info" then "Run anyway". This is normal.
+echo    (Also built, optional: PC-Migrate-GUI.exe)
+echo      Same program, but antivirus software tends to flag it.
+echo      Use the .cmd unless you have a reason not to.
 echo.
 echo    Next: run the "upload to GitHub" bat in this folder.
 echo.
@@ -124,12 +134,13 @@ goto :end
 
 :checksoff
 echo ============================================================
-echo    COMPILED - but the static check reported problems
+echo    BUILT - but the static check reported problems
 echo ============================================================
 echo.
-echo    The exe WAS produced. Scroll up and look at the [FAIL]
+echo    The files WERE produced. Scroll up and look at the [FAIL]
 echo    lines from Step 3 - those are real issues worth fixing.
 echo.
+echo    File: %~dp0PC-Migrate.cmd
 echo    File: %~dp0PC-Migrate-GUI.exe
 echo.
 goto :end

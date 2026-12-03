@@ -3,6 +3,11 @@ PC-Migrate-GUI.exe
 *.exe
 *.exe.prebuild-bak
 
+# 打包产物：单文件启动器。它是 Build-CMD.ps1 从 PC-Migrate-GUI.ps1 生成的，
+# 内容和源码逐字节一致，属于构建输出，不入库（跟 exe 一个道理）。
+PC-Migrate.cmd
+PC-Migrate.cmd.bak
+
 # 测试脚本 dump 出来的内嵌代码，每次运行都会重新生成
 extracted-blocks/
 

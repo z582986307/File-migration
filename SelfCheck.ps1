@@ -1039,6 +1039,60 @@ if ($text -match 'FileMode\]::Open' -and $text -match 'FileAccess\]::Read') {
 }
 
 # ------------------------------------------------------------------
+# The single-file .cmd. It carries the whole script, so the two things that can
+# silently break it are (a) how it finds itself and (b) whether the cmd section
+# stays out of PowerShell's way. Both have bitten this project already.
+# ------------------------------------------------------------------
+$bcmd = Join-Path $here 'Build-CMD.ps1'
+if (Test-Path -LiteralPath $bcmd) {
+    $bsrc = Get-Content -LiteralPath $bcmd -Raw
+
+    # The header's marker lookup must not match the header line itself. The line
+    # contains the marker's three pieces joined, so IndexOf finds it only in the
+    # payload - if it were one literal, the "payload" would start mid-command.
+    if ($bsrc -match "''#PS''\s*\+\s*''START''\s*\+\s*''#''") {
+        Ok 'the single-file marker is assembled so the header cannot match itself'
+    } else {
+        Bad 'the cmd header contains the marker as one literal - the payload offset would be wrong'
+    }
+    # The payload has to keep its BOM, or PowerShell reads 156 KB of Chinese as GBK.
+    if ($bsrc -match 'has no UTF-8 BOM' -and $bsrc -match 'does not start with a UTF-8 BOM') {
+        Ok 'the single-file build refuses a payload without a UTF-8 BOM'
+    } else {
+        Bad 'nothing stops a BOM-less payload from being packed - Chinese would come out as garbage'
+    }
+    # The build must prove the payload round-trips, not just that it wrote bytes.
+    if ($bsrc -match 'byte-identical to PC-Migrate-GUI\.ps1' -and $bsrc -match '\$extracted') {
+        Ok 'the single-file build re-extracts the payload and compares it byte-for-byte'
+    } else {
+        Bad 'the single-file build does not verify what it packed'
+    }
+    # The generated file's NAME must stay ASCII: a non-ASCII name is what turned
+    # into mojibake when the file travelled through a zip / USB stick.
+    if ($bsrc -match "\`$OutFile = Join-Path \`$here 'PC-Migrate\.cmd'") {
+        Ok 'the generated launcher has an ASCII name (survives zips and USB sticks)'
+    } else {
+        Bad 'the generated launcher name is not plain ASCII - it can arrive as mojibake'
+    }
+} else {
+    Bad 'Build-CMD.ps1 is missing - the single-file launcher cannot be produced'
+}
+
+# Inside the shipped .cmd the script is evaluated by Invoke-Expression, where
+# $PSCommandPath is empty (measured). Elevation has to fall back to the variable
+# the header exported, or "run as administrator" cannot find the file to restart.
+if ($text -match '\$__me\s*=\s*\$env:PCMIG_SELF') {
+    Ok 'elevation falls back to the launcher path the .cmd exported'
+} else {
+    Bad 'elevation relies on $PSCommandPath alone - it is empty inside the single-file .cmd'
+}
+if ($text -match "ComSpec.*-Verb RunAs" -or $text -match "Start-Process -FilePath \`$env:ComSpec") {
+    Ok 'elevation re-runs the .cmd through cmd.exe (not powershell.exe, which would mis-parse it)'
+} else {
+    Bad 'elevation does not relaunch the .cmd correctly - a .cmd is not a PowerShell script'
+}
+
+# ------------------------------------------------------------------
 Say ''
 Say '============================================================'
 $total = $fail + $logicFail

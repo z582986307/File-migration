@@ -27,23 +27,48 @@
 # ==================================================================
 #  自提权
 # ==================================================================
+# 三种运行方式都要能提权：
+#   1. 单个 .cmd（打包出来的，整个脚本就在那个 .cmd 里）
+#   2. 单独的 .ps1（右键「使用 PowerShell 运行」）
+#   3. exe（它把 .ps1 解到临时目录再跑）
+# 第 3 种下 $PSCommandPath 指的就是解出来的 .ps1，重启它即可；第 1 种下
+# 那是 .cmd，得让 cmd.exe 以管理员身份再跑一次那个 .cmd（它自己会重新解开、
+# 重新转交，于是拿到权限）。怎么找出「我自己在哪」要分情况说：
+#   · 单独跑 .ps1 / exe 时，$PSCommandPath 就是答案；
+#   · 从 .cmd 里解出来执行时，脚本是被 Invoke-Expression 求值的，$PSCommandPath
+#     实测为空（而且 iex 里根本看不到外层作用域的它）——那种情况下 .cmd 已经把
+#     自己的完整路径放进环境变量 PCMIG_SELF 了，读它即可。
 $__id = [Security.Principal.WindowsIdentity]::GetCurrent()
 $__pr = New-Object Security.Principal.WindowsPrincipal($__id)
 if (-not $__pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     $__exe = (Get-Process -Id $PID).Path
     $__ok  = $false
-    if ($__exe -match '(?i)(powershell|pwsh)(\.exe)?$' -and
-        $PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
-        try {
-            Start-Process -FilePath $__exe -Verb RunAs -WindowStyle Hidden `
-                -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
-            $__ok = $true
-        } catch {
+    $__me  = $env:PCMIG_SELF
+    if (-not $__me) { $__me = $PSCommandPath }
+    if (-not $__me) { try { $__me = $MyInvocation.MyCommand.Path } catch { } }
+    if ($__exe -match '(?i)(powershell|pwsh)(\.exe)?$' -and $__me -and (Test-Path -LiteralPath $__me)) {
+        if ($__me -match '(?i)\.(cmd|bat)$') {
+            # 单文件模式：这个进程本身就是那个 .cmd 转交过来的（它的头两行
+            # 调用 powershell 执行同一份脚本）。提权就是让 cmd.exe 以管理员
+            # 身份再跑一次那个 .cmd——它会重新解开、重新转交，于是拿到权限。
+            # 注意这里必须起 cmd.exe，不能起 powershell.exe：/c 是 cmd 的开关。
+            $__arg = '/c ""' + $__me + '""'
             try {
-                Start-Process -FilePath $__exe -Verb RunAs `
-                    -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+                Start-Process -FilePath $env:ComSpec -Verb RunAs -WindowStyle Hidden -ArgumentList $__arg
                 $__ok = $true
             } catch { }
+        } else {
+            $__arg = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$__me`""
+            try {
+                Start-Process -FilePath $__exe -Verb RunAs -WindowStyle Hidden -ArgumentList $__arg
+                $__ok = $true
+            } catch {
+                try {
+                    Start-Process -FilePath $__exe -Verb RunAs `
+                        -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$__me`""
+                    $__ok = $true
+                } catch { }
+            }
         }
     }
     if (-not $__ok -and $__exe) {
